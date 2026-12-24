@@ -213,7 +213,7 @@ function canjearTokenPorTicket(token) {
  */
 function funcionesPasarela_() {
   return {
-    actualizarMotivoRecurrencia, adminCancelarReserva, aprobarSolicitudRecurrente,
+    actualizarMotivoRecurrencia, adminCancelarReserva, aprobarSolicitudRecurrente, aprobarSolicitudesRecurrentes,
     backend_actualizarIncidencia, backend_toggleMantenimiento, cancelarGrupoRecurrente,
     cancelarRecurrenciaAprobada, cancelarReservaCliente, cargarDisponibilidadRecurso,
     crearNuevaReserva, crearRecurrenteDirecta, crearReservasMultitramo, crearSolicitudRecurrente,

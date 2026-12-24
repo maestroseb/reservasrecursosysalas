@@ -11,9 +11,18 @@ function reportarIncidencia(datos) {
     if (!userEmail) throw new Error("Usuario no identificado");
     if (!checkUserAuthorization(userEmail).isAuthorized) throw new Error("No tienes acceso al sistema.");
 
-    const ss = getDB();
-    const sheet = ss.getSheetByName(SHEETS.INCIDENCIAS);
+    // Valores del navegador: solo se aceptan los que ofrece el formulario
+    const recurso = getDatosEstaticos_().recursos.find(r => String(r.id_recurso) === String(datos.id_recurso));
+    if (!recurso) throw new Error("El recurso no existe.");
+    const prioridad = ['Baja', 'Media', 'Alta', 'Crítica'].includes(datos.prioridad) ? datos.prioridad : 'Media';
+    const categoria = String(datos.categoria || 'Otro').replace(/[<>"'&]/g, '').slice(0, 60);
+    const descripcion = String(datos.descripcion || '');
 
+    const sheet = getDB().getSheetByName(SHEETS.INCIDENCIAS);
+    const fechaReporte = new Date();
+
+    // Con lock: dos avisos a la vez no pueden recibir el mismo ID
+    const alta = conLockScript_(() => {
     // Generar ID único: Año corto + secuencial
     const año = new Date().getFullYear().toString().slice(-2); // "25"
 
@@ -39,13 +48,13 @@ function reportarIncidencia(datos) {
     // Datos a guardar
     const nuevaFila = [
       nuevoId,                           // A - ID_Incidencia
-      datos.id_recurso || '',            // B - ID_Recurso
-      datos.nombre_recurso || '',        // C - Nombre_Recurso (cache)
+      recurso.id_recurso,                // B - ID_Recurso
+      recurso.nombre,                    // C - Nombre_Recurso (cache)
       userEmail,                         // D - Email_Usuario
-      new Date(),                        // E - Fecha_Reporte
-      datos.categoria || 'Otro',         // F - Categoria
-      datos.prioridad || 'Media',        // G - Prioridad
-      datos.descripcion || '',           // H - Descripcion
+      fechaReporte,                      // E - Fecha_Reporte
+      categoria,                         // F - Categoria
+      prioridad,                         // G - Prioridad
+      textoSeguro_(descripcion),         // H - Descripcion
       'Pendiente',                       // I - Estado
       '',                                // J - Notas_Admin (vacío)
       ''                                 // K - Fecha_Resolucion (vacío)
@@ -53,23 +62,31 @@ function reportarIncidencia(datos) {
 
     // Insertar
     sheet.appendRow(nuevaFila);
+    return { success: true, id: nuevoId };
+    });
+    if (!alta.success) return alta;
+    const nuevoId = alta.id;
 
     // Email al admin
     enviarEmailNuevaIncidencia_({
       id: nuevoId,
-      recurso: datos.nombre_recurso,
+      recurso: recurso.nombre,
       usuario: userEmail,
-      categoria: datos.categoria,
-      prioridad: datos.prioridad,
-      descripcion: datos.descripcion
+      categoria: categoria,
+      prioridad: prioridad,
+      descripcion: descripcion
     });
-
-    purgarCache();
 
     return {
       success: true,
       message: 'Incidencia reportada correctamente',
-      id: nuevoId
+      id: nuevoId,
+      // La incidencia creada, para mostrarla sin volver a pedir la lista
+      incidencia: {
+        ID_Incidencia: nuevoId, ID_Recurso: recurso.id_recurso, Nombre_Recurso: recurso.nombre,
+        Email_Usuario: userEmail, Fecha_Reporte: fechaReporte.toISOString(), Categoria: categoria,
+        Prioridad: prioridad, Descripcion: descripcion, Estado: 'Pendiente', Notas_Admin: '', Fecha_Resolucion: ''
+      }
     };
 
   } catch (e) {
@@ -176,13 +193,13 @@ function backend_actualizarIncidencia(idIncidencia, accion, valor) {
     // --- LOGICA ACCIONES ---
 
     if (accion === 'PRIORIDAD') {
-      sheet.getRange(fila, 7).setValue(valor);
+      sheet.getRange(fila, 7).setValue(textoSeguro_(valor));
       return { exito: true };
     }
 
     // ✅ AÑADIR ESTO: Cambiar estado sin resolver
     if (accion === 'ESTADO') {
-      sheet.getRange(fila, 9).setValue(valor);
+      sheet.getRange(fila, 9).setValue(textoSeguro_(valor));
       return { exito: true };
     }
 
@@ -191,7 +208,7 @@ function backend_actualizarIncidencia(idIncidencia, accion, valor) {
       sheet.getRange(fila, 11).setValue(new Date());
 
       let notaFinal = valor || oldNote;
-      if (valor) sheet.getRange(fila, 10).setValue(valor);
+      if (valor) sheet.getRange(fila, 10).setValue(textoSeguro_(valor));
 
       enviarEmailIncidenciaResuelta_({
         id: idIncidencia, recurso: recName, email: userEmail, notas: notaFinal
@@ -200,7 +217,7 @@ function backend_actualizarIncidencia(idIncidencia, accion, valor) {
     }
 
     if (accion === 'EDITAR_NOTA') {
-      sheet.getRange(fila, 10).setValue(valor);
+      sheet.getRange(fila, 10).setValue(textoSeguro_(valor));
       return { exito: true };
     }
 
@@ -269,20 +286,7 @@ function backend_toggleMantenimiento(idRecurso, nuevoEstado) {
 
 function enviarEmailNuevaIncidencia_(datos) {
   try {
-    // Obtener email del admin desde CONFIG
-    const ss = getDB();
-    const configSheet = ss.getSheetByName('CONFIG');
-    let emailAdmin = '';
-
-    if (configSheet) {
-      const configData = configSheet.getDataRange().getValues();
-      for (let i = 1; i < configData.length; i++) {
-        if (configData[i][0] === 'email_admin') {
-          emailAdmin = configData[i][1];
-          break;
-        }
-      }
-    }
+    let emailAdmin = getConfigValue('email_admin', '');
 
     // Fallback: enviar al primer admin activo
     if (!emailAdmin) {

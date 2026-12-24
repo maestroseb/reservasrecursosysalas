@@ -83,6 +83,7 @@
     }
 
     function pedirCodigo() {
+      if ($('btnPedirCodigo').disabled) return; // Intro repetido: cada código nuevo anula el anterior
       var email = $('emailInput').value.trim();
       if (!email) { error('Escribe tu correo.'); return; }
       $('btnPedirCodigo').disabled = true;

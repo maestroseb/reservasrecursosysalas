@@ -86,3 +86,9 @@ Con *Ejecutar como: Usuario que implementa*, Google **solo** facilita el email d
 - Reglas CSS duplicadas unificadas sin cambio visual; foco visible con teclado (`:focus-visible`).
 
 ### Pendiente / a decidir
+
+## ✅ Revisión v1.7.0 — velocidad, errores y limpieza
+Detalle en `CHANGELOG.md`. Quedan a decidir:
+- Aprobar tarde una solicitud recurrente crea también las reservas de fechas ya pasadas, y no comprueba los bloqueos de *Disponibilidad*.
+- Cambiar el ID de un tramo actualiza *Disponibilidad*, pero no las reservas ni solicitudes que ya lo usan.
+- El enlace de cancelación del email cancela al abrirse, sin pedir confirmación (un antivirus de correo que visite enlaces podría activarlo).

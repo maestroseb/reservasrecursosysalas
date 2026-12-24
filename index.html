@@ -8,7 +8,7 @@
   <title>Sistema de Reservas</title>
 
   <!-- Iconify CDN -->
-  <script defer src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
+  <script async src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
 
   <!-- Tailwind CSS precompilado (antes se compilaba en el navegador con tailwind.js) -->
   <?!= include('tailwind-css'); ?>
@@ -1091,7 +1091,8 @@
       const btnIrAdmin = document.getElementById('btnIrAdmin');
       const btnVolver = document.getElementById('btnVolverApp');
 
-      // Mostrar Panel
+      // Ocultar las vistas de la app y mostrar el panel
+      document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
       if (adminPanel) {
          adminPanel.classList.remove('hidden');
          adminPanel.classList.add('active'); 
@@ -1101,11 +1102,6 @@
       if(btnIrAdmin) btnIrAdmin.classList.add('hidden');
       if(btnVolver) btnVolver.classList.remove('hidden');
 
-      // Abrir pestaña Reservas por defecto si no hay ninguna activa
-      const tabReservasBtn = document.querySelector('.admin-tab-btn[data-tab="reservas"]');
-      if(tabReservasBtn && !document.querySelector('.admin-tab-btn.active')) {
-          tabReservasBtn.click();
-      }
   };
 
   // ✅ NUEVA: FUNCIÓN PARA CERRAR LA INTERFAZ ADMIN
@@ -1127,18 +1123,26 @@
     console.log('🔒 Panel Admin cerrado');
   };
 
-  // 3. EVENTO PRINCIPAL: DOMContentLoaded
-  document.addEventListener('DOMContentLoaded', function() {
+  window.DATOS_INICIALES = <?!= datosInicialesJs ?>;
+
+  // 3. ARRANQUE: se llama al final de la página, sin esperar a los scripts externos (iconos)
+  function iniciarApp() {
     
     // --- A. INICIALIZACIÓN DE LA APP (Cargar tarjetas, etc.) ---
     if (typeof initializeVariables === 'function') initializeVariables();
     if (typeof setupEventListeners === 'function') setupEventListeners();
-    if (typeof showLoading === 'function') showLoading();
-    
-    google.script.run
-      .withSuccessHandler(onInitialDataSuccess)
-      .withFailureHandler(onFailure)
-      .getStaticData();
+
+    if (window.DATOS_INICIALES) {
+      // Los datos ya vienen dentro de la página
+      onInitialDataSuccess(window.DATOS_INICIALES);
+      window.DATOS_INICIALES = null;
+    } else {
+      showLoading();
+      google.script.run
+        .withSuccessHandler(onInitialDataSuccess)
+        .withFailureHandler(onFailure)
+        .getStaticData();
+    }
 
     // ✅ AÑADIDO: Cargar incidencias en segundo plano (para badge del header)
     google.script.run
@@ -1165,8 +1169,6 @@
     const btnIrAdmin = document.getElementById('btnIrAdmin');
     const btnVolver = document.getElementById('btnVolverApp');
     const adminPanel = document.getElementById('tab-admin');
-    
-    const step1App = document.getElementById('step1') || document.getElementById('step1_Recursos');
 
     // 1. MOSTRAR BOTÓN ADMIN SI ES ADMIN
     if (window.IS_ADMIN && containerAdmin) {
@@ -1177,9 +1179,6 @@
     if (btnIrAdmin) {
       btnIrAdmin.addEventListener('click', function() {
         console.log("🔧 Usuario solicita entrar a Admin...");
-
-        // Ocultar vistas de la App
-        document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
 
         if (typeof adminDataReady !== 'undefined' && adminDataReady) {
             console.log("⚡ Datos listos. Abriendo instantáneamente.");
@@ -1223,7 +1222,6 @@
           globalState.recursoActual = null;
           globalState.fechaActual = null;
           globalState.tramoActual = null;
-          globalState.disponibilidad = [];
         }
         
         // 5. Cambiar botones del Header
@@ -1235,36 +1233,9 @@
           hideMessages();
         }
 
-        // 7. Recargar datos por si hubo cambios en admin
-        if (typeof adminHaCambiadoDatos !== 'undefined' && adminHaCambiadoDatos === true) {
-          console.log('📊 Detectados cambios guardados, recargando vista...');
-          
-          if (typeof window.recargarDatosApp === 'function') {
-            window.recargarDatosApp();
-          }
-          
-          // ✅ AÑADIDO: También recargar incidencias
-          if (typeof cargarIncidencias === 'function') {
-            google.script.run
-            .withSuccessHandler(function(response) {
-            if (response && response.success) {
-           todasLasIncidencias = response.incidencias || [];
-           actualizarContadorIncidencias();
-           }
-           })
-           .withFailureHandler(function(error) {
-           console.warn('⚠️ Error al recargar incidencias:', error);
-           })
-           .getIncidencias();
-          }
-          
-          adminHaCambiadoDatos = false;
-        } else {
-          console.log('✨ No hay cambios guardados, vista sin modificar');
-        }
       });
     }
-  });
+  }
 
   </script>
 
@@ -1275,6 +1246,8 @@
   <? if (isAdminForJs === 'true') { ?>
   <?!= include('admin-scripts'); ?>
   <? } ?>
+
+  <script>iniciarApp();</script>
 
 </body>
 

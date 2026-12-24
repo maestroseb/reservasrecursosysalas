@@ -425,8 +425,7 @@
           </iconify-icon>
           <input type="text" id="buscadorUsuarios"
                placeholder="Buscar por nombre o email..."
-               class="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none shadow-sm"
-               onkeyup="renderTablaUsuarios()">
+               class="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none shadow-sm">
         </div>
       </div>
 
@@ -693,8 +692,7 @@
             <iconify-icon icon="mdi:magnify" class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400"></iconify-icon>
             <input type="text" id="buscadorReservas"
                  placeholder="Buscar..."
-                 class="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
-                 onkeyup="renderTablaReservas()">
+                 class="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm">
           </div>
 
           <!-- Filtros en fila con scroll horizontal -->
@@ -1051,49 +1049,6 @@
   </div>
 </div>
 
-<div id="modalEditarNota"
-  class="fixed inset-0 z-[9999] hidden overflow-y-auto bg-gray-900/50 backdrop-blur-sm transition-opacity"
-  aria-modal="true">
-  <div class="flex min-h-screen items-center justify-center p-4 text-center sm:p-0">
-    <div
-      class="relative transform overflow-hidden rounded-2xl bg-white text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-md">
-
-      <div class="bg-gray-50 px-6 py-5 flex items-center gap-4 border-b border-gray-100">
-        <div class="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-full bg-blue-100 sm:h-10 sm:w-10">
-          <iconify-icon icon="mdi:comment-edit-outline" class="text-xl text-blue-600"></iconify-icon>
-        </div>
-        <div>
-          <h3 class="text-lg font-semibold leading-6 text-gray-900" id="modalEditarNotaTitle">Motivo del Bloqueo</h3>
-          <p class="text-sm text-gray-500">Añade una nota explicativa</p>
-        </div>
-      </div>
-
-      <div class="px-6 py-6">
-        <label for="notaTextarea" class="block text-sm font-medium leading-6 text-gray-900 mb-2">Descripción</label>
-        <textarea id="notaTextarea" rows="4" class="block w-full rounded-xl border-0 py-3 px-4 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-blue-600 sm:text-sm sm:leading-6 resize-none bg-gray-50/50 focus:bg-white transition-all" placeholder="Ej: Festivo, Mantenimiento, Reservado para examen..."></textarea>
-        <input type="hidden" id="notaTramoId">
-        <input type="hidden" id="notaDia">
-      </div>
-
-      <div class="bg-gray-50/80 px-6 py-4 flex gap-3 items-center">
-
-        <button type="button" onclick="cerrarModalEditarNota()"
-          class="px-4 py-2.5 text-sm font-medium text-gray-500 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 hover:text-gray-700 transition-colors shadow-sm whitespace-nowrap">
-    Cancelar
-  </button>
-
-        <button type="button" onclick="guardarNotaModal()"
-          class="flex-1 justify-center rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-md shadow-blue-600/20 hover:bg-blue-500 transition-all active:scale-95 flex items-center gap-2">
-    <iconify-icon icon="mdi:content-save-outline" class="text-lg"></iconify-icon>
-    <span>Guardar Nota</span>
-  </button>
-
-      </div>
-
-    </div>
-  </div>
-</div>
-
 <!-- ========================================
    MODAL: HISTORIAL DE RECURRENCIAS
    ======================================== -->
@@ -1125,7 +1080,6 @@
       <!-- Filtros -->
       <div class="px-6 py-3 border-b border-gray-100 flex flex-col gap-2 shrink-0">
         <input type="text" id="busquedaHistorial" placeholder="Buscar..."
-          onkeyup="filtrarHistorialRecurrencias()"
           class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
         <div class="flex gap-1 overflow-x-auto pb-1 -mx-1 px-1">
           <button onclick="setFiltroHistorial('todas')" data-filtro="todas"

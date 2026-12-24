@@ -14,7 +14,7 @@ const DB_SCHEMA = {
   'Config':   { headers: ['CLAVE', 'VALOR', 'DESCRIPCION'], color: '#64748b' },
   'Incidencias':   { headers: ['ID_Incidencia',	'ID_Recurso',	'Nombre_Recurso',	'Email_Usuario',	'Fecha_Reporte',	'Categoria',	'Prioridad',	'Descripcion',	'Estado',	'Notas_Admin',	'Fecha_Resolucion'], color: '#64748b' },
   'Reservas': { headers: ['ID_Reserva', 'ID_Recurso', 'Email_Usuario', 'Fecha', 'Curso', 'ID_Tramo', 'Cantidad', 'Estado', 'Notas', 'Timestamp', 'ID_Solicitud_Recurrente'], color: '#059669' },
-  'SolicitudesRecurrentes': { headers: ['ID_Solicitud', 'ID_Recurso', 'Nombre_Recurso', 'Email_Usuario', 'Nombre_Usuario', 'Dias_Semana', 'ID_Tramo', 'Nombre_Tramo', 'Fecha_Inicio', 'Fecha_Fin', 'Motivo', 'Estado', 'Fecha_Solicitud', 'Fecha_Resolucion', 'Admin_Resolutor', 'Notas_Admin'], color: '#8b5cf6' }
+  'SolicitudesRecurrentes': { headers: ['ID_Solicitud', 'ID_Recurso', 'Nombre_Recurso', 'Email_Usuario', 'Nombre_Usuario', 'Dias_Semana', 'ID_Tramo', 'Nombre_Tramo', 'Fecha_Inicio', 'Fecha_Fin', 'Motivo', 'Estado', 'Fecha_Solicitud', 'Fecha_Resolucion', 'Admin_Resolutor', 'Notas_Admin', 'Cantidad'], color: '#8b5cf6' }
 };
 
 // ==========================================
@@ -28,7 +28,8 @@ function ejecutarSetupVinculado() {
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const currentUser = Session.getActiveUser().getEmail();
+    // Si Google no da el email (otro dominio), el administrador es quien implementa la app
+    const currentUser = Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
     
     // 🔥 MAGIA: Obtenemos la URL actual automáticamente
     const currentUrl = ScriptApp.getService().getUrl(); 
@@ -38,13 +39,13 @@ function ejecutarSetupVinculado() {
     }
 
     // 1. Crear estructura (pestañas)
-    crearEstructuraInterna(ss);
+    crearEstructuraInterna_(ss);
 
     // 2. Rellenar datos y GUARDAR LA URL EN CONFIG (CORREGIDO: ahora pasa currentUrl y email admin)
-    crearDatosEjemploInterno(ss, currentUrl, currentUser);
+    crearDatosEjemploInterno_(ss, currentUrl, currentUser);
 
     // 3. Hacer Admin al usuario que está ejecutando esto
-    asegurarAdminInterno(ss, currentUser);
+    asegurarAdminInterno_(ss, currentUser);
 
     // 4. Marcar como instalado (IMPORTANTE: usar SETUP_COMPLETED para consistencia)
     const props = PropertiesService.getScriptProperties();
@@ -52,12 +53,6 @@ function ejecutarSetupVinculado() {
     props.setProperty('INSTALL_DATE', new Date().toISOString());
     props.setProperty('WEB_APP_URL', currentUrl);
     props.setProperty('FECHA_ACTIVACION', new Date().toISOString());
-
-    // Limpieza opcional de la hoja por defecto
-    const hojaDefault = ss.getSheetByName("Hoja 1");
-    if (hojaDefault && hojaDefault.getLastRow() === 0) {
-      ss.deleteSheet(hojaDefault);
-    }
 
     return { success: true, url: currentUrl };
 
@@ -71,9 +66,12 @@ function ejecutarSetupVinculado() {
 // 🔧 FUNCIONES INTERNAS
 // ==========================================
 
-function crearEstructuraInterna(ss) {
-  const sheets = ss.getSheets();
-  if (sheets.length > 0) sheets[0].setName("Temp_Init");
+function crearEstructuraInterna_(ss) {
+  // Hoja por defecto de un archivo nuevo: se elimina al final, solo si está vacía y no es del sistema
+  // (si el archivo es copia de otro con datos, la primera pestaña puede ser una de las nuestras)
+  const primera = ss.getSheets()[0];
+  const propias = Object.keys(DB_SCHEMA).map(n => n.toLowerCase());
+  const sobra = primera && primera.getLastRow() === 0 && !propias.includes(primera.getName().toLowerCase());
 
   for (const [sheetName, config] of Object.entries(DB_SCHEMA)) {
     let sheet = ss.getSheetByName(sheetName);
@@ -84,15 +82,18 @@ function crearEstructuraInterna(ss) {
     r.setBackground(config.color).setFontColor('white').setFontWeight('bold').setHorizontalAlignment('center');
     sheet.setFrozenRows(1);
     
-    if(sheetName === 'Cursos') sheet.getRange('F1').setValue('botones');
+    if (sheetName === 'Cursos' && !sheet.getRange('D1').getValue()) sheet.getRange('D1').setValue('botones');
   }
   
-  const tempSheet = ss.getSheetByName("Temp_Init");
-  if (tempSheet) ss.deleteSheet(tempSheet);
+  if (sobra) ss.deleteSheet(primera);
 }
 
 // --- 🌟 FUNCIÓN CORREGIDA: Ahora recibe currentUrl y adminEmail como parámetros ---
-function crearDatosEjemploInterno(ss, currentUrl, adminEmail) {
+function crearDatosEjemploInterno_(ss, currentUrl, adminEmail) {
+  // Solo se rellenan las hojas vacías: nunca se pisan datos existentes
+  const rellenar = (sheet, filas) => {
+    if (sheet.getLastRow() < 2) sheet.getRange(2, 1, filas.length, filas[0].length).setValues(filas);
+  };
 
   // A. RECURSOS
   const sheetRec = ss.getSheetByName('Recursos');
@@ -100,7 +101,7 @@ function crearDatosEjemploInterno(ss, currentUrl, adminEmail) {
     ['REC-INFO', 'Sala Informática', 'Sala', 'mdi:desktop-classic', 'Planta 1', 25, 'Sala con PCs fijos', 'Activo'],
     ['REC-CARR1', 'Carro Portátiles 1', 'Agrupado', 'mdi:laptop', 'Secretaría', 30, '30 Chromebooks', 'Activo']
   ];
-  sheetRec.getRange(2, 1, recursos.length, recursos[0].length).setValues(recursos);
+  rellenar(sheetRec, recursos);
 
   // B. TRAMOS
   const sheetTram = ss.getSheetByName('Tramos');
@@ -111,14 +112,14 @@ function crearDatosEjemploInterno(ss, currentUrl, adminEmail) {
     ['T004', '4ª Hora', '12:00', '13:00'],
     ['T005', '5ª Hora', '13:00', '14:00']
   ];
-  sheetTram.getRange(2, 1, tramos.length, tramos[0].length).setValues(tramos);
+  rellenar(sheetTram, tramos);
 
   // C. CURSOS
   const sheetCur = ss.getSheetByName('Cursos');
   const cursos = [
-    ['Primaria', '6º Primaria A', 1, 'PRI-6A', '']
+    ['Primaria', '6º Primaria A']
   ];
-  sheetCur.getRange(2, 1, cursos.length, cursos[0].length).setValues(cursos);
+  rellenar(sheetCur, cursos);
 
   // D. CONFIGURACIÓN (Con email del admin instalador y opciones de notificación)
   const sheetConfig = ss.getSheetByName('Config');
@@ -138,10 +139,10 @@ function crearDatosEjemploInterno(ss, currentUrl, adminEmail) {
     ['dominios_acceso', '', 'Acceso con código: solo estos dominios (ej: g.educaand.es, gmail.com). Vacío = cualquiera'],
     ['url_webapp', currentUrl, 'URL automática de la aplicación']
   ];
-  sheetConfig.getRange(2, 1, configData.length, 3).setValues(configData);
+  rellenar(sheetConfig, configData);
 }
 
-function asegurarAdminInterno(ss, email) {
+function asegurarAdminInterno_(ss, email) {
   const sheet = ss.getSheetByName('Usuarios');
   const data = sheet.getDataRange().getValues();
   

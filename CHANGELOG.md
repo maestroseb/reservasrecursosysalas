@@ -1,5 +1,35 @@
 # Historial de versiones
 
+## v1.7.0 — Revisión completa: velocidad y fiabilidad
+
+### Más rápido
+- **Apertura**: los datos llegan dentro de la propia página, sin una segunda llamada al servidor, y la app arranca sin esperar a la librería de iconos.
+- **Elegir recurso**: calendario y tramos aparecen al instante; la disponibilidad se refresca por detrás y solo se repinta si ha cambiado. *Mis reservas* también es inmediato.
+- **Guardado**: los datos se preparan antes del bloqueo y los emails se envían después de soltarlo, así que varios profesores guardando a la vez se esperan menos. Recursos, tramos, cursos y disponibilidad se escriben de una vez, y de la disponibilidad solo se envían las casillas cambiadas.
+- **Aprobar todas** las recurrentes: una sola llamada.
+
+### Corregido
+- Tramos con guion en el ID (`T-006`, el formato que crea el propio panel): fallaban las recurrentes.
+- Al reservar, un error de conexión dejaba bloqueado el botón *Confirmar*; al cancelar, el hueco no se liberaba en pantalla.
+- El límite fijo de las 13:10 impedía reservar tramos de tarde para hoy: ahora manda `minutos_antelacion`. El calendario desactiva los días posteriores a `dias_vista_maximo`.
+- Panel de administración:
+  - Los cambios sin guardar se conservan al cambiar de pestaña, y se avisa al cambiar de recurso en Disponibilidad.
+  - Pulsar *Admin* durante la precarga ya no deja la pantalla en blanco.
+  - Los tramos nuevos no repiten ID, y se rechazan IDs duplicados o vacíos.
+  - Al guardar usuarios no se pierden los que se hayan dado de alta mientras tanto, y siempre queda al menos un administrador activo.
+- "Fin de curso" en recurrentes creadas desde julio apunta al año siguiente. Las fechas ya no se desplazan un día por la noche.
+- Una recurrencia directa que no puede generar ninguna reserva da error en vez de quedar registrada vacía.
+- La instalación nunca borra ni sobrescribe hojas con datos.
+
+### Seguridad
+- Consultar la disponibilidad exige ser usuario autorizado; aprobar o listar recurrentes, ser administrador.
+- Corregida una inyección de código posible desde las incidencias, y las notas que empiezan por `=` se guardan como texto.
+
+### Limpieza
+- Eliminadas unas 1.000 líneas de código sin uso o duplicado.
+
+**Archivos a actualizar desde la v1.6.1** (todos a la vez): `AdminFunctions.gs`, `Codigo.gs`, `Incidencias.gs`, `ReservasRecurrentes.gs`, `Sesion.gs`, `Setup.gs`, `acceso.html`, `admin-panel.html`, `admin-scripts.html`, `index.html`, `registro.html`, `scripts.html`, `styles.html`. Después, crea una **nueva versión** de la implementación.
+
 ## v1.6.1 — Cantidad en reservas recurrentes
 
 ### Nuevo
