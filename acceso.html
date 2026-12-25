@@ -100,6 +100,7 @@
     }
 
     function verificarCodigo() {
+      if ($('btnVerificar').disabled) return;
       var codigo = $('codigoInput').value.replace(/\D/g, '');
       if (codigo.length !== 6) { error('El código tiene 6 cifras.'); return; }
       $('btnVerificar').disabled = true;

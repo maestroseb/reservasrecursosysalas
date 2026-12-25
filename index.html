@@ -507,17 +507,6 @@
 
       <div class="p-4 sm:p-5 overflow-y-auto custom-scrollbar bg-gray-50/50 flex-1">
 
-        <div id="myReservationsSpinner" class="hidden flex flex-col items-center justify-center py-12">
-          <iconify-icon icon="mdi:loading" class="text-4xl text-blue-500 animate-spin mb-3"></iconify-icon>
-          <p class="text-sm font-medium text-gray-400">Consultando agenda...</p>
-        </div>
-
-        <div id="myReservationsError"
-          class="hidden p-4 bg-red-50 border border-red-100 text-red-600 rounded-xl text-sm font-medium flex items-center gap-2 mb-4">
-          <iconify-icon icon="mdi:alert-circle" class="text-lg shrink-0"></iconify-icon>
-          <span id="myReservationsErrorText">Error desconocido</span>
-        </div>
-
         <div id="myReservationsEmpty" class="hidden flex flex-col items-center justify-center py-10 text-center">
           <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mb-3">
             <iconify-icon icon="mdi:calendar-blank-outline" class="text-3xl text-gray-400"></iconify-icon>
@@ -1168,7 +1157,6 @@
     const containerAdmin = document.getElementById('adminButtonsContainer');
     const btnIrAdmin = document.getElementById('btnIrAdmin');
     const btnVolver = document.getElementById('btnVolverApp');
-    const adminPanel = document.getElementById('tab-admin');
 
     // 1. MOSTRAR BOTÓN ADMIN SI ES ADMIN
     if (window.IS_ADMIN && containerAdmin) {

@@ -9,7 +9,7 @@ function reportarIncidencia(datos) {
   try {
     const userEmail = emailActual_();
     if (!userEmail) throw new Error("Usuario no identificado");
-    if (!checkUserAuthorization(userEmail).isAuthorized) throw new Error("No tienes acceso al sistema.");
+    if (!checkUserAuthorization_(userEmail).isAuthorized) throw new Error("No tienes acceso al sistema.");
 
     // Valores del navegador: solo se aceptan los que ofrece el formulario
     const recurso = getDatosEstaticos_().recursos.find(r => String(r.id_recurso) === String(datos.id_recurso));
@@ -102,7 +102,7 @@ function reportarIncidencia(datos) {
 
 function getIncidencias() {
   try {
-    if (!checkUserAuthorization(emailActual_()).isAuthorized) {
+    if (!checkUserAuthorization_(emailActual_()).isAuthorized) {
       return { success: false, error: "No tienes acceso al sistema." };
     }
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -230,6 +230,10 @@ function backend_actualizarIncidencia(idIncidencia, accion, valor) {
  * Cambiar estado de recurso desde Incidencias (Versión corregida)
  */
 function backend_toggleMantenimiento(idRecurso, nuevoEstado) {
+  return conLockScript_(() => toggleMantenimientoSinLock_(idRecurso, nuevoEstado));
+}
+
+function toggleMantenimientoSinLock_(idRecurso, nuevoEstado) {
   try {
     if (!isUserAdmin()) throw new Error("Acceso denegado");
 
@@ -286,7 +290,7 @@ function backend_toggleMantenimiento(idRecurso, nuevoEstado) {
 
 function enviarEmailNuevaIncidencia_(datos) {
   try {
-    let emailAdmin = getConfigValue('email_admin', '');
+    let emailAdmin = getConfigValue_('email_admin', '');
 
     // Fallback: enviar al primer admin activo
     if (!emailAdmin) {

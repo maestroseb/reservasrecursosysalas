@@ -182,6 +182,8 @@ function asegurarAdminInterno_(ss, email) {
  * * @return {void} Solo imprime logs en la consola.
  */
 function repararInstalacionYGuardarURL() {
+  // Solo desde el editor: en la app web el visitante no es el propietario del script
+  if (Session.getActiveUser().getEmail() !== Session.getEffectiveUser().getEmail()) throw new Error("Acción no permitida.");
   Logger.log("🔧 INICIANDO REPARACIÓN DEL SISTEMA...");
 
   try {

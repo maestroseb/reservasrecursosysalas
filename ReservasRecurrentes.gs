@@ -136,7 +136,7 @@ const DIAS_LETRA_ = { L: 'Lunes', M: 'Martes', X: 'Miércoles', J: 'Jueves', V: 
 // "L:T001,L:T002,M:T001" (o el formato antiguo "L,M") -> "Lunes, Martes"
 function diasLegibles_(dias) {
   const nombres = String(dias || '').split(',').map(x => x.split(':')[0].trim().toUpperCase())
-    .filter(Boolean).map(d => DIAS_LETRA_[d] || d);
+    .filter(d => DIAS_LETRA_[d]).map(d => DIAS_LETRA_[d]);
   return [...new Set(nombres)].join(', ');
 }
 
@@ -186,7 +186,7 @@ function crearSolicitudRecurrente(datos) {
     }
 
     const userEmail = emailActual_();
-    const auth = checkUserAuthorization(userEmail);
+    const auth = checkUserAuthorization_(userEmail);
     if (!auth.isAuthorized) throw new Error('No tienes acceso al sistema.');
 
     const { recursos, tramos } = getDatosEstaticos_();
@@ -198,6 +198,7 @@ function crearSolicitudRecurrente(datos) {
 
     // Verificar que todos los tramos existen
     for (const sel of seleccionesNormalizadas) {
+      if (!/^[LMXJVSD]$/.test(sel.dia)) throw new Error('Día no válido');
       if (!tramosMap[sel.id_tramo]) {
         throw new Error('Tramo no encontrado: ' + sel.id_tramo);
       }
@@ -226,6 +227,7 @@ function crearSolicitudRecurrente(datos) {
     // Fecha de inicio (hoy o la especificada)
     const fechaInicio = datos.fecha_inicio ? new Date(datos.fecha_inicio) : new Date();
     const fechaFin = new Date(datos.fecha_fin);
+    if (!(fechaFin.getTime() >= new Date().setHours(0, 0, 0, 0))) throw new Error('La fecha de finalización ya ha pasado');
 
     // Crear fila
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
@@ -323,7 +325,8 @@ function getSolicitudesRecurrentes(filtroEstado) {
       fecha_solicitud: serializarFecha(row[COLS_SOLICITUDES.FECHA_SOLICITUD]),
       fecha_resolucion: serializarFecha(row[COLS_SOLICITUDES.FECHA_RESOLUCION]),
       admin_resolutor: String(row[COLS_SOLICITUDES.ADMIN_RESOLUTOR] || ''),
-      notas_admin: String(row[COLS_SOLICITUDES.NOTAS_ADMIN] || '')
+      notas_admin: String(row[COLS_SOLICITUDES.NOTAS_ADMIN] || ''),
+      cantidad: parseInt(row[COLS_SOLICITUDES.CANTIDAD], 10) || 1
     })).filter(s => s.id_solicitud); // Filtrar filas vacías
 
     // Filtrar por estado si se especifica
@@ -414,7 +417,7 @@ function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
     if (solicitud.estado !== 'Pendiente') throw new Error('Esta solicitud ya fue procesada');
 
     // Generar las reservas
-    const resultado = generarReservasDesdeRecurrente_(solicitud);
+    const resultado = generarReservasDesdeRecurrenteSinLock_(solicitud);
 
     if (!resultado.success) {
       throw new Error(resultado.error || 'Error al generar reservas');
@@ -468,6 +471,16 @@ function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
  * @param {string} motivoRechazo - Motivo del rechazo
  */
 function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
+  // Con el mismo bloqueo que aprobar: si coinciden dos administradores, solo vale el primero
+  const res = conLockScript_(() => rechazarSolicitudSinLock_(idSolicitud, motivoRechazo));
+  if (res.datosEmail) {
+    enviarEmailSolicitudRechazada_(res.datosEmail);
+    delete res.datosEmail;
+  }
+  return res;
+}
+
+function rechazarSolicitudSinLock_(idSolicitud, motivoRechazo) {
   try {
     Logger.log('❌ Rechazando solicitud: ' + idSolicitud);
 
@@ -508,19 +521,18 @@ function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
     // Actualizar estado
     resolverSolicitud_(sheet, filaIndex, 'Rechazada', adminEmail, motivoRechazo);
 
-    // Enviar email al usuario
-    enviarEmailSolicitudRechazada_({
-      email: solicitud.email_usuario,
-      nombre: solicitud.nombre_usuario,
-      recurso: solicitud.nombre_recurso,
-      dias: solicitud.dias_semana,
-      tramo: solicitud.nombre_tramo,
-      motivo: motivoRechazo
-    });
-
-    Logger.log('✅ Solicitud ' + idSolicitud + ' rechazada');
-
-    return { success: true, message: 'Solicitud rechazada' };
+    return {
+      success: true,
+      message: 'Solicitud rechazada',
+      datosEmail: {
+        email: solicitud.email_usuario,
+        nombre: solicitud.nombre_usuario,
+        recurso: solicitud.nombre_recurso,
+        dias: solicitud.dias_semana,
+        tramo: solicitud.nombre_tramo,
+        motivo: motivoRechazo
+      }
+    };
 
   } catch (error) {
     Logger.log('❌ Error en rechazarSolicitudRecurrente: ' + error.message);
@@ -534,7 +546,7 @@ function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
 function actualizarMotivoRecurrencia(idSolicitud, motivo) {
   try {
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       return { success: false, error: 'No tienes permisos para esta acción' };
     }
 
@@ -567,7 +579,7 @@ function cancelarRecurrenciaAprobada(idSolicitud) {
     Logger.log('🚫 Cancelando recurrencia aprobada: ' + idSolicitud);
 
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
@@ -766,7 +778,14 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
       .map(b => b.dia_semana + '|' + b.id_tramo));
 
     // Recursos agrupados (carros...): se comprueban las UNIDADES libres, no solo si hay alguna reserva
-    const recursoRec = getDatosEstaticos_().recursos.find(r => String(r.id_recurso) === String(solicitud.id_recurso));
+    // (los datos estáticos solo tienen los activos: uno en mantenimiento se busca en la hoja)
+    const esEste = r => String(r.id_recurso).trim() === String(solicitud.id_recurso).trim();
+    const { recursos, tramos } = getDatosEstaticos_();
+    const recursoRec = recursos.find(esEste) || sheetToObjects(ss.getSheetByName(SHEETS.RECURSOS)).find(esEste);
+    if (!recursoRec) throw new Error('El recurso ya no existe');
+    const inicioTramo = {}; // id -> "HH:mm"
+    tramos.forEach(t => { inicioTramo[String(t.id_tramo).trim()] = ('0' + String(t.hora_inicio || '')).slice(-5); });
+    const ahora = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
     const agrupado = esRecursoAgrupado_(recursoRec);
     const capacidadRec = agrupado ? (parseInt(recursoRec.capacidad, 10) || 1) : 1;
     const cantidadRec = agrupado ? Math.max(1, parseInt(solicitud.cantidad, 10) || 1) : 1;
@@ -801,6 +820,9 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
         const tramosParaEsteDia = seleccionesMap[diaLetra]; // Array de tramos
 
         for (const tramoActual of tramosParaEsteDia) {
+          const inicio = inicioTramo[String(tramoActual).trim()];
+          if (inicio === undefined) throw new Error('El tramo ' + tramoActual + ' ya no existe');
+          if (inicio.length === 5 && fechaISO + ' ' + inicio < ahora) continue; // el de hoy ya ha empezado
           // Verificar si ya hay reservas para ese recurso/fecha/tramo
           const unidadesOcupadas = ocupacion[fechaISO + '|' + String(tramoActual)] || 0;
           const yaReservado = agrupado
@@ -895,7 +917,10 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
     Logger.log('🗑️ Eliminando reservas del grupo recurrente: ' + idSolicitud);
 
     const userEmail = emailActual_();
-    const esAdmin = checkIfAdmin(userEmail);
+    const auth = checkUserAuthorization_(userEmail);
+    if (!auth.isAuthorized) throw new Error('No tienes acceso al sistema.');
+    const esAdmin = auth.isAdmin;
+    let fueraDePlazo = 0;
     const ss = getDB();
     const sheetReservas = ss.getSheetByName(SHEETS.RESERVAS);
 
@@ -905,6 +930,7 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
     const colEmail = headers.findIndex(h => h.toString().toLowerCase().includes('email_usuario'));
     const colEstado = headers.findIndex(h => h.toString().toLowerCase() === 'estado');
     const colFecha = headers.findIndex(h => h.toString().toLowerCase() === 'fecha');
+    const colTramo = headers.findIndex(h => h.toString().toLowerCase() === 'id_tramo');
 
     if (colIdSolicitud === -1) {
       throw new Error('La columna id_solicitud_recurrente no existe en la hoja de reservas');
@@ -933,6 +959,12 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
           continue; // Saltar reservas de otros usuarios si no es admin
         }
 
+        // Mismo plazo que al cancelar una sola (horas_cancelacion)
+        if (!esAdmin && motivoBloqueoCancelacion_(data[i][colFecha], data[i][colTramo])) {
+          fueraDePlazo++;
+          continue;
+        }
+
         // Agregar fila a la lista de eliminación
         filasAEliminar.push(i + 1); // +1 porque los índices de Sheets son 1-based
       }
@@ -957,8 +989,10 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
 
     return {
       success: true,
-      message: `Se han eliminado ${eliminadas} reservas futuras`,
-      canceladas: eliminadas
+      message: `Se han eliminado ${eliminadas} reservas futuras` +
+        (fueraDePlazo ? `. ${fueraDePlazo} se mantienen porque ya no están en plazo de cancelación` : ''),
+      canceladas: eliminadas,
+      mantenidas: fueraDePlazo
     };
 
   } catch (error) {
@@ -984,7 +1018,7 @@ function eliminarTramoDeRecurrenciaSinLock_(idSolicitud, diaLetra, idTramo) {
     Logger.log(`🔧 Eliminando tramo ${diaLetra}:${idTramo} de recurrencia ${idSolicitud}`);
 
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
@@ -1109,7 +1143,7 @@ function crearRecurrenteDirecta(datos) {
     const adminEmail = emailActual_();
 
     // Verificar que es admin
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
@@ -1141,6 +1175,7 @@ function crearRecurrenteDirecta(datos) {
 
     const fechaInicio = datos.fecha_inicio ? new Date(datos.fecha_inicio) : new Date();
     const fechaFin = new Date(datos.fecha_fin);
+    if (!(fechaFin.getTime() >= new Date().setHours(0, 0, 0, 0))) throw new Error('La fecha de finalización ya ha pasado');
 
     // Crear solicitud ya aprobada
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
@@ -1222,7 +1257,7 @@ function crearRecurrenteDirecta(datos) {
  */
 function getConflictosRecurrencia(idRecurso) {
   try {
-    if (!checkUserAuthorization(emailActual_()).isAuthorized) throw new Error('No tienes acceso al sistema.');
+    if (!checkUserAuthorization_(emailActual_()).isAuthorized) throw new Error('No tienes acceso al sistema.');
     const ss = getDB();
     const hoy = new Date();
     hoy.setHours(0, 0, 0, 0);
@@ -1300,20 +1335,11 @@ function getConflictosRecurrencia(idRecurso) {
       disponibilidad.forEach(d => {
         if (String(d.id_recurso) !== String(idRecurso)) return;
 
-        // Si Permitido es false/no/0, está bloqueado
-        const permitido = d.permitido;
-        const esBloqueado = permitido === false ||
-                           permitido === 'false' ||
-                           permitido === 'FALSE' ||
-                           permitido === 'No' ||
-                           permitido === 'no' ||
-                           permitido === 'NO' ||
-                           permitido === 0 ||
-                           permitido === '0';
+        const esBloqueado = !estaPermitido_(d.permitido);
 
         if (esBloqueado) {
           const diaRaw = String(d.dia_semana || '').toLowerCase().trim();
-          const dia = diasMap[diaRaw] || diaRaw.toUpperCase().charAt(0);
+          const dia = diasMap[diaRaw.replace(/^\d+\s*/, '')] || diaRaw.toUpperCase().charAt(0);
           const tramo = d.id_tramo;
 
           if (dia && tramo) {
@@ -1350,7 +1376,7 @@ function getConflictosRecurrencia(idRecurso) {
  */
 function enviarEmailNuevaSolicitudRecurrente_(datos) {
   try {
-    const adminEmail = getConfigValue('email_admin', '');
+    const adminEmail = getConfigValue_('email_admin', '');
     if (!adminEmail) {
       Logger.log('⚠️ No hay email de admin configurado');
       return;
@@ -1541,8 +1567,8 @@ function enviarEmailSolicitudRechazada_(datos) {
 /**
  * Verifica si un usuario es administrador
  */
-function checkIfAdmin(email) {
+function checkIfAdmin_(email) {
   // Misma regla que el resto de la app (respeta 'Activo'; antes un admin desactivado seguía pasando)
   if (!email) return false;
-  return checkUserAuthorization(email).isAdmin === true;
+  return checkUserAuthorization_(email).isAdmin === true;
 }

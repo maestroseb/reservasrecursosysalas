@@ -14,17 +14,25 @@ function esValorVerdadero_(v) {
   return t === 'true' || t === 'si' || t === 'yes';
 }
 
+// Columna "Permitido" de Disponibilidad: vacío o cualquier otro valor cuenta como bloqueado
+function estaPermitido_(v) {
+  return v === 1 || String(v).trim() === '1' || esValorVerdadero_(v);
+}
+
 // Ejecuta fn con el bloqueo global del script (mismo que usa crearNuevaReserva)
 // Reentrante: si esta petición ya lo tiene, no lo vuelve a pedir ni lo suelta antes de tiempo.
+let LOCK_TOMADO_ = false;
 function conLockScript_(fn) {
+  if (LOCK_TOMADO_) return fn();
   const lock = LockService.getScriptLock();
-  if (lock.hasLock()) return fn();
   if (!lock.tryLock(20000)) {
     return { success: false, error: "El sistema está ocupado. Inténtalo de nuevo en unos segundos." };
   }
+  LOCK_TOMADO_ = true;
   try {
     return fn();
   } finally {
+    LOCK_TOMADO_ = false;
     // Los cambios deben estar en la hoja antes de dejar pasar a la siguiente petición
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
   }
@@ -47,7 +55,7 @@ function reescribirTabla_(sheet, filas, numCols) {
 function isUserAdmin() {
   if (ADMIN_POR_ENLACE_FIRMADO_) return true; // solo durante una aprobación desde enlace firmado
   const email = emailActual_();
-  const authResult = checkUserAuthorization(email);
+  const authResult = checkUserAuthorization_(email);
   return authResult.isAdmin || false;
 }
 
@@ -60,7 +68,7 @@ function isUserAdmin() {
 function getAdminData() {
   try {
     const email = emailActual_();
-    const authResult = checkUserAuthorization(email);
+    const authResult = checkUserAuthorization_(email);
 
     if (!authResult || !authResult.isAdmin) {
       return { success: false, error: "No tienes permisos de administrador." };
@@ -167,7 +175,7 @@ function getAdminData() {
       cursosData.modoVisualizacion = /^lista(do)?$/i.test(String(modoViz).trim()) ? 'lista' : 'botones';
       try {
         const dataC = sheetCursos.getRange(2, 1, sheetCursos.getLastRow()-1, 2).getValues(); // ✅ Solo 2 columnas
-        cursosData.cursos = dataC.map(r => ({ etapa: r[0], curso: r[1] })); // ✅ Simple
+        cursosData.cursos = dataC.map(r => ({ etapa: String(r[0]), curso: String(r[1]) })); // ✅ Simple
       } catch(e) { cursosData.cursos = []; }
     }
 
@@ -216,20 +224,12 @@ function saveAllCursos(data) {
     const ss = getDB();
     const sheet = ss.getSheetByName(SHEETS.CURSOS);
     
-    // 1. Guardar preferencia visualización (Celda D1)
-    // El cambio es añadir "|| 'botones'" para que nunca quede vacío
-    const modoAGuardar = data.modoVisualizacion || 'botones'; 
-    sheet.getRange('D1').setValue(modoAGuardar);
-    
-    // 2. Etapa, Curso
-    const res = conLockScript_(() => {
+    return conLockScript_(() => {
+      sheet.getRange('D1').setValue(data.modoVisualizacion || 'botones');
       reescribirTabla_(sheet, (data.cursos || []).map(c => [c.etapa || '', c.curso || '']), 2);
+      purgarCache();
       return { success: true };
     });
-    if (!res.success) return res;
-
-    purgarCache();
-    return { success: true };
     
   } catch (e) { return { success: false, error: e.toString() }; }
 }
@@ -248,7 +248,8 @@ function saveBatchRecursos(recursos) {
     const ids = (recursos || []).map(r => String(r.id_recurso || '').trim());
     if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error("Hay recursos sin ID o con el ID repetido.");
 
-    const res = conLockScript_(() => {
+    // La caché se purga aún con el lock: quien espera para reservar ya lee los datos nuevos
+    return conLockScript_(() => {
       reescribirTabla_(sheet, (recursos || []).map(r => [
         r.id_recurso,            // A
         r.nombre || '',          // B
@@ -259,12 +260,9 @@ function saveBatchRecursos(recursos) {
         r.descripcion || '',     // G
         r.estado || 'Activo',    // H
       ]), 8);
+      purgarCache();
       return { success: true };
     });
-    if (!res.success) return res;
-
-    purgarCache(); // Limpiar caché para que la app móvil se actualice
-    return { success: true };
     
   } catch (e) { 
     return { success: false, error: "Error al guardar recursos: " + e.toString() }; 
@@ -285,23 +283,24 @@ function saveBatchTramos(listaTramos) {
     const ids = (listaTramos || []).map(t => String(t.id_tramo || '').trim());
     if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error("Hay tramos sin ID o con el ID repetido.");
 
-    const res = conLockScript_(() => {
+    return conLockScript_(() => {
       // Si un tramo guardado cambia de ID, se actualiza en todas las hojas que lo usan
       const cambios = {};
       listaTramos.forEach(t => {
         const nuevo = String(t.id_tramo).trim();
         if (t._originalId && String(t._originalId).trim() !== nuevo) cambios[String(t._originalId).trim()] = nuevo;
       });
+      // Un ID "antiguo" que sigue en uso por otro tramo no es un cambio de nombre: no se le quitan sus reservas
+      const sinCambio = new Set(listaTramos.filter(t => t._originalId && String(t._originalId).trim() === String(t.id_tramo).trim())
+        .map(t => String(t.id_tramo).trim()));
+      Object.keys(cambios).forEach(id => { if (sinCambio.has(id)) delete cambios[id]; });
       if (Object.keys(cambios).length) renombrarTramos_(ss, cambios);
       reescribirTabla_(sheetTramos, listaTramos.map(t => [
         t.id_tramo, t.Nombre_Tramo || t.nombre, t.hora_inicio, t.hora_fin
       ]), 4);
-      return { success: true };
+      purgarCache();
+      return { success: true, message: "Tramos guardados y referencias actualizadas." };
     });
-    if (!res.success) return res;
-
-    purgarCache();
-    return { success: true, message: "Tramos guardados y referencias actualizadas." };
     
   } catch (e) { return { success: false, error: e.toString() }; }
 }
@@ -331,7 +330,9 @@ function renombrarTramos_(ss, cambios) {
   }
 
   const solicitudes = getOrCreateSheetSolicitudesRecurrentes();
-  enColumna(solicitudes, COLS_SOLICITUDES.ID_TRAMO + 1, nuevoId);
+  // Varios tramos se guardan como "T001;T002"
+  enColumna(solicitudes, COLS_SOLICITUDES.ID_TRAMO + 1, v =>
+    String(v).includes(';') ? String(v).split(';').map(nuevoId).join(';') : nuevoId(v));
   // "L:T001,M:T002" -> se cambia la parte del tramo
   enColumna(solicitudes, COLS_SOLICITUDES.DIAS_SEMANA + 1, v => String(v).split(',').map(par => {
     const k = par.indexOf(':');
@@ -495,7 +496,6 @@ function saveBatchDisponibilidadConValidacion(cambios, forzar = false) {
 
     // Comprobar, cancelar y guardar en un mismo bloqueo; los emails, después de soltarlo
     const res = conLockScript_(() => guardarDisponibilidadSinLock_(cambios, forzar));
-    if (res.success) purgarCache();
     (res.avisos || []).forEach(enviarNotificacionCancelacionDisponibilidad_);
     delete res.avisos;
     return res;
@@ -521,14 +521,19 @@ function guardarDisponibilidadSinLock_(cambios, forzar) {
     }
 
     let avisos = [];
+    let eliminadas = []; // para que el panel actualice sus reservas sin volver a cargarlas
     if (conflictos.tieneConflictos) {
       const cancelaciones = procesarCancelacionesPorDisponibilidad_(conflictos.afectados);
       if (!cancelaciones.success) return cancelaciones;
       avisos = cancelaciones.avisos;
+      const porId = {};
+      conflictos.afectados.forEach(a => { (porId[a.id_solicitud] = porId[a.id_solicitud] || []).push(`${a.dia_letra}:${a.id_tramo}`); });
+      eliminadas = Object.keys(porId).map(id => ({ id: id, tramos: porId[id] }));
     }
 
     saveBatchDisponibilidadSinLock_(cambios);
-    return { success: true, avisos: avisos };
+    purgarCache();
+    return { success: true, avisos: avisos, eliminadas: eliminadas };
 }
 
 /**
@@ -765,12 +770,11 @@ function saveBatchUsuarios(usuariosList, emailsConocidos) {
       throw new Error("Debe quedar al menos un administrador activo.");
     }
     reescribirTabla_(sheet, dataToSave, 5);
-    SpreadsheetApp.flush();
+    purgarCache();
     } finally {
       lock.releaseLock();
     }
     
-    purgarCache();
     return { success: true, message: "Usuarios actualizados correctamente" };
     
   } catch (e) {
@@ -862,6 +866,10 @@ function adminCancelarReserva(idReserva) {
    GUARDAR CONFIGURACIÓN (BACKEND ⚙️)
    =========================================== */
 function saveBatchConfig(configList) {
+  return conLockScript_(() => saveBatchConfigSinLock_(configList));
+}
+
+function saveBatchConfigSinLock_(configList) {
   try {
     if (!isUserAdmin()) throw new Error("Permiso denegado");
     
@@ -994,7 +1002,7 @@ function migrarIdSolicitudRecurrente_() {
 function getDatosMatrizUnificada(idRecurso) {
   try {
     const email = emailActual_();
-    const authResult = checkUserAuthorization(email);
+    const authResult = checkUserAuthorization_(email);
 
     if (!authResult || !authResult.isAdmin) {
       return { success: false, error: "No tienes permisos de administrador." };
@@ -1025,9 +1033,7 @@ function getDatosMatrizUnificada(idRecurso) {
           else if (diaRaw.includes("Jueves")) diaFinal = "Jueves";
           else if (diaRaw.includes("Viernes")) diaFinal = "Viernes";
 
-          let permRaw = String(row[4]).trim().toLowerCase();
-          let permFinal = 'Si';
-          if (permRaw === 'no' || permRaw === 'false' || permRaw === '0') permFinal = 'No';
+          const permFinal = estaPermitido_(row[4]) ? 'Si' : 'No';
 
           return {
             id_tramo: String(row[2]).trim(),

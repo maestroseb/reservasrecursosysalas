@@ -44,6 +44,13 @@ function refrescarDisponibilidad() {
         JSON.stringify([result.disponibilidad, result.reservas]);
       globalState.disponibilidad = result.disponibilidad;
       globalState.reservas = result.reservas;
+      const miEmail = String(globalState.userEmail || '').toLowerCase();
+      const mias = result.reservas.filter(r => String(r.email_usuario || '').toLowerCase() === miEmail)
+        .sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
+      const ids = lista => lista.map(r => r.id_reserva).sort().join();
+      const cambianMias = ids(mias) !== ids(globalState.misReservasActivas);
+      globalState.misReservasActivas = mias;
+      if (cambianMias) repintarMisReservas();
       if (cambia && globalState.recursoActual) loadTramos();
     })
     .withFailureHandler((e) => console.warn('No se pudo refrescar la disponibilidad:', e))
@@ -211,7 +218,6 @@ function switchView(viewToHide, viewToShow) {
 /* === CARGA INICIAL DE DATOS === */
 
 function onInitialDataSuccess(data) {
-  console.log("✅ Datos iniciales (V4 Optimizado) recibidos:", data);
   if (!data || data.success === false) {
     onFailure({ message: (data && data.error) || "No se recibieron datos del servidor." });
     return;
@@ -396,17 +402,26 @@ function minutosAntelacion() {
   return isNaN(m) ? 30 : m; // mismo valor por defecto que el servidor
 }
 
-// ¿Se puede reservar todavía un tramo que empieza a esa hora de hoy?
-function aTiempoHoy(horaInicio) {
+// ¿Se puede reservar todavía un tramo que empieza a esa hora ese día?
+function aTiempo(fecha, horaInicio) {
   const [h, m] = String(horaInicio || '').split(':').map(Number);
   if (!horaInicio || isNaN(h)) return true;
-  const inicio = new Date();
+  const inicio = new Date(fecha);
   inicio.setHours(h, m || 0, 0, 0);
   return inicio - new Date() >= minutosAntelacion() * 60000;
 }
 
 function quedanTramosHoy() {
-  return globalState.tramos.some(t => aTiempoHoy(t.hora_inicio));
+  return globalState.tramos.some(t => aTiempo(new Date(), t.hora_inicio));
+}
+
+// Último día que se puede reservar
+function fechaLimite() {
+  const dias = parseInt((globalState.configuracion || {}).dias_vista_maximo, 10);
+  const limite = new Date();
+  limite.setHours(0, 0, 0, 0);
+  limite.setDate(limite.getDate() + (isNaN(dias) ? 5 : dias)); // mismo valor por defecto que el servidor
+  return limite;
 }
 
 /* ============================================
@@ -487,9 +502,7 @@ function renderCalendar(year, month) {
   const hoy = new Date();
   hoy.setHours(0, 0, 0, 0);
   const esTardeHoy = !quedanTramosHoy();
-  const diasVista = parseInt((globalState.configuracion || {}).dias_vista_maximo, 10);
-  const limite = new Date(hoy);
-  limite.setDate(limite.getDate() + (isNaN(diasVista) ? 5 : diasVista)); // mismo valor por defecto que el servidor
+  const limite = fechaLimite();
 
   let htmlDias = '';
   for (let day = 1; day <= lastDay.getDate(); day++) {
@@ -616,8 +629,7 @@ function loadTramos() {
   let tramosHtml = '';
   let tramosCount = 0;
   
-  const hoyHoras = new Date(); hoyHoras.setHours(0, 0, 0, 0);
-  const esHoy = (fecha.getTime() === hoyHoras.getTime());
+  const fueraDeLimite = fecha > fechaLimite();
 
   // 4. GENERAR TRAMOS
   globalState.tramos.forEach(tramo => {
@@ -717,8 +729,8 @@ function loadTramos() {
             }
           }
           
-          // Hora pasada (si es hoy)
-          if (!isDisabled && esHoy && !aTiempoHoy(tramo.hora_inicio)) {
+          // Hora pasada, sin la antelación mínima o más allá del límite de días
+          if (!isDisabled && (fueraDeLimite || !aTiempo(fecha, tramo.hora_inicio))) {
              isDisabled = true;
              mensaje = "Fuera de plazo";
              buttonClass = "tramo-btn-no-permitido";
@@ -1226,17 +1238,19 @@ function handleConfirmReservation() {
     return;
   }
   
-  confirmModalButton.disabled = true;
-  confirmModalButton.textContent = "Reservando...";
-  
   const cantidad = parseInt(cantidadInput.value, 10);
   const max = parseInt(cantidadInput.max, 10);
   
   if (!(cantidad >= 1 && cantidad <= max)) {
-    showError('Cantidad no válida. Debe ser entre 1 y ' + max + '.');
-    restaurarBotonConfirmar();
+    // Aviso del propio campo: un toast quedaría detrás de la ventana
+    cantidadInput.setCustomValidity('Cantidad no válida. Debe ser entre 1 y ' + max + '.');
+    cantidadInput.reportValidity();
+    cantidadInput.setCustomValidity('');
     return;
   }
+
+  confirmModalButton.disabled = true;
+  confirmModalButton.textContent = "Reservando...";
   
   showLoading();
   modal.close();
@@ -1292,8 +1306,10 @@ function onReservaSuccess(response) {
     versionReservas++;
     const nuevas = response.nuevasReservas || [response.nuevaReserva];
     nuevas.forEach(r => {
-      globalState.reservas.push(r);
-      globalState.misReservasActivas.push(r);
+      // Un refresco simultáneo ha podido traerla ya
+      [globalState.reservas, globalState.misReservasActivas].forEach(lista => {
+        if (!lista.some(x => x.id_reserva === r.id_reserva)) lista.push(r);
+      });
     });
     
     // Ordenar mis reservas por fecha
@@ -1323,11 +1339,8 @@ function openMyReservationsModal() {
   // Cachear elementos
   const modal = $('myReservationsModal');
   const list = $('myReservationsList');
-  const errorDiv = $('myReservationsError');
   const emptyDiv = $('myReservationsEmpty');
-  const spinner = $('myReservationsSpinner');
 
-  
   // ✅ BLOQUEAR SCROLL
   document.body.style.overflow = 'hidden';
 
@@ -1337,19 +1350,23 @@ function openMyReservationsModal() {
   
   // Reset visual
   list.innerHTML = '';
-  errorDiv.classList.add('hidden');
   emptyDiv.classList.add('hidden');
   
   // Datos ya en memoria: no hace falta llamar al servidor
   pintarMisReservas(globalState.misReservasActivas);
 }
 
+// Solo si la ventana sigue abierta (no la abre)
+function repintarMisReservas() {
+  if (!$('myReservationsModal').classList.contains('hidden')) pintarMisReservas(globalState.misReservasActivas);
+}
+
 function pintarMisReservas(misReservas) {
   const list = $('myReservationsList');
-  const spinner = $('myReservationsSpinner');
   const emptyDiv = $('myReservationsEmpty');
 
-  spinner.classList.add('hidden');
+  list.innerHTML = '';
+  emptyDiv.classList.add('hidden');
 
   if (misReservas.length === 0) {
     emptyDiv.classList.remove('hidden');
@@ -1415,7 +1432,7 @@ function pintarMisReservas(misReservas) {
             <div class="flex-1 min-w-0">
               <p class="text-sm font-bold text-purple-800 truncate">${escHTML(recurso.nombre)}</p>
               <p class="text-xs text-purple-600 font-medium truncate">${escHTML(motivoDisplay)}</p>
-              <p class="text-[10px] text-purple-400 mt-0.5">${grupo.length} reservas · ${escHTML(tramosTexto)}</p>
+              <p class="text-[10px] text-purple-400 mt-0.5"><span id="cuenta_${acordeonId}">${grupo.length}</span> reservas · ${escHTML(tramosTexto)}</p>
             </div>
             <iconify-icon id="icon_${acordeonId}" icon="mdi:chevron-down" class="text-xl text-purple-400 shrink-0 transition-transform duration-200"></iconify-icon>
           </button>
@@ -1433,7 +1450,7 @@ function pintarMisReservas(misReservas) {
           const tramoInfo = (() => { const t = globalState.tramos.find(t => t.id_tramo === res.id_tramo); return t ? `${t.hora_inicio}-${t.hora_fin}` : ''; })();
 
           html += `
-              <div id="reserva-item-${res.id_reserva}" class="flex items-center justify-between bg-white p-2 rounded-lg border border-gray-100">
+              <div id="reserva-item-${res.id_reserva}" class="relative flex items-center justify-between bg-white p-2 rounded-lg border border-gray-100">
                 <div class="flex items-center gap-2">
                   <span class="text-xs font-medium text-blue-600 bg-blue-50 px-2 py-0.5 rounded">${fechaFinal}</span>
                   ${tramoInfo ? `<span class="text-[10px] text-purple-500 bg-purple-50 px-1.5 py-0.5 rounded">${tramoInfo}</span>` : ''}
@@ -1608,6 +1625,8 @@ function confirmarCancelacionReserva() {
 function onCancelReservationSuccess(response, reservaId) {
   if (response.success) {
     const canceledId = response.canceledId;
+    const cancelada = globalState.misReservasActivas.find(r => r.id_reserva === canceledId);
+    const grupoId = cancelada && cancelada.id_solicitud_recurrente;
     
     // ✅ ANIMAR SALIDA Y LUEGO ELIMINAR
     const itemToRemove = document.getElementById('reserva-item-' + canceledId);
@@ -1616,6 +1635,13 @@ function onCancelReservationSuccess(response, reservaId) {
       
       setTimeout(() => {
         itemToRemove.remove();
+
+        if (grupoId) {
+          const quedan = globalState.misReservasActivas.filter(r => r.id_solicitud_recurrente === grupoId).length;
+          const cuenta = document.getElementById('cuenta_recGrupo_' + String(grupoId).replace(/[^a-zA-Z0-9]/g, '_'));
+          if (!quedan) repintarMisReservas(); // no dejar un grupo vacío
+          else if (cuenta) cuenta.textContent = quedan;
+        }
         
         // ✅ MOSTRAR EMPTY STATE SI YA NO HAY RESERVAS (con comprobación segura)
         const myReservationsList = document.getElementById('myReservationsList');
@@ -1711,21 +1737,18 @@ async function confirmarCancelacionGrupo() {
     });
 
     if (result.success) {
-      showSuccess(`Se cancelaron ${result.canceladas || 0} reservas del grupo.`);
+      showSuccess(result.message);
 
-      // Eliminar de misReservasActivas las que pertenecen a este grupo
-      globalState.misReservasActivas = globalState.misReservasActivas.filter(
-        r => r.id_solicitud_recurrente !== idSolicitud
-      );
-
-      // Eliminar de reservas globales
       versionReservas++;
-      globalState.reservas = globalState.reservas.filter(
-        r => r.id_solicitud_recurrente !== idSolicitud
-      );
-
-      // Recargar la lista de reservas
-      openMyReservationsModal();
+      if (result.mantenidas) {
+        refrescarDisponibilidad(); // alguna sigue en pie por el plazo de cancelación
+      } else {
+        const esOtra = r => r.id_solicitud_recurrente !== idSolicitud;
+        globalState.misReservasActivas = globalState.misReservasActivas.filter(esOtra);
+        globalState.reservas = globalState.reservas.filter(esOtra);
+        repintarMisReservas();
+        if (globalState.recursoActual) loadTramos();
+      }
 
       setTimeout(hideMessages, 2500);
     } else {
@@ -1799,9 +1822,9 @@ function prepararCampoCantidadRecUsuario() {
   }
 }
 
-function abrirModalSolicitudRecurrente() {
-  console.log('🔄 Abriendo modal de solicitud recurrente');
+let peticionConflictos = 0;
 
+function abrirModalSolicitudRecurrente() {
   if (!globalState.recursoActual) {
     showToast('warning', 'Selecciona primero un recurso');
     return;
@@ -1829,8 +1852,10 @@ function abrirModalSolicitudRecurrente() {
   if (spinnerConflictos) spinnerConflictos.classList.remove('hidden');
 
   // Cargar conflictos en segundo plano y actualizar calendario
+  const peticion = ++peticionConflictos; // una respuesta de una apertura anterior ya no vale
   google.script.run
     .withSuccessHandler(function(result) {
+      if (peticion !== peticionConflictos) return;
       // Ocultar spinner
       if (spinnerConflictos) spinnerConflictos.classList.add('hidden');
 
@@ -1839,11 +1864,16 @@ function abrirModalSolicitudRecurrente() {
           recurrenciasOcupadas: result.recurrenciasOcupadas || [],
           nodisponibles: result.nodisponibles || []
         };
-        // Regenerar matriz con los conflictos
+        // Regenerar matriz con los conflictos, conservando lo ya marcado que siga libre
+        const marcadas = [...seleccionesRecurrentes];
+        seleccionesRecurrentes.clear();
         generarMatrizRecurrente();
+        marcadas.forEach(id => { const k = id.lastIndexOf('-'); toggleCeldaRecurrente(id.slice(0, k), id.slice(k + 1)); });
+        actualizarContadorRecurrente();
       }
     })
     .withFailureHandler(function(error) {
+      if (peticion !== peticionConflictos) return;
       // Ocultar spinner en caso de error
       if (spinnerConflictos) spinnerConflictos.classList.add('hidden');
       console.error('Error cargando conflictos:', error);
@@ -2053,6 +2083,10 @@ function enviarSolicitudRecurrente() {
       return;
     }
     fechaFin = new Date(fechaInput + 'T00:00:00');
+    if (fechaInput < formatDateToISO(new Date())) {
+      mostrarErrorRecurrente('La fecha de finalización ya ha pasado');
+      return;
+    }
   }
 
   // Obtener motivo
@@ -2352,7 +2386,7 @@ function enviarReporteIncidencia() {
   const selectorRecurso = document.getElementById('selectorRecursoIncidencia');
   const selectRecurso = document.getElementById('incidenciaRecursoSelect');
 
-  if (!incidenciaRecursoActual && selectorRecurso && !selectorRecurso.classList.contains('hidden')) {
+  if (selectorRecurso && !selectorRecurso.classList.contains('hidden')) {
     // Obtener recurso del selector
     const valorSeleccionado = selectRecurso.value;
     if (!valorSeleccionado) {
@@ -3042,9 +3076,8 @@ function ejecutarToggleMantenimiento(idRecurso, nuevoEstadoRecurso) {
           );
           if (idxAdmin !== -1) {
             AdminState.recursos[idxAdmin].estado = nuevoEstadoRecurso;
-            if (AdminState.recursosOriginales && AdminState.recursosOriginales[idxAdmin]) {
-              AdminState.recursosOriginales[idxAdmin].estado = nuevoEstadoRecurso;
-            }
+            const original = (AdminState.recursosOriginales || []).find(r => String(r.id_recurso).trim() === String(idRecurso).trim());
+            if (original) original.estado = nuevoEstadoRecurso;
           }
         }
 
@@ -3093,6 +3126,7 @@ function ejecutarCambioEstado(idIncidencia, nuevoEstado, notaCierre) {
              if(notaCierre) todasLasIncidencias[indexTodas].Notas_Admin = notaCierre;
           }
           
+          actualizarContadorIncidencias();
           renderIncidencias();
        } else {
           showToast('error', 'Error: ' + res.error);
@@ -3337,9 +3371,10 @@ function cerrarModalNotaIncidencia() {
 
 function guardarNotaIncidenciaModal() {
   if (!incidenciaIdActual) return;
+  const id = incidenciaIdActual; // puede abrirse otra incidencia antes de la respuesta
   
   const nuevaNota = document.getElementById('modalNotaIncidenciaTexto').value.trim();
-  const inc = incidenciasActuales.find(i => i.ID_Incidencia === incidenciaIdActual);
+  const inc = incidenciasActuales.find(i => i.ID_Incidencia === id);
   
   if (inc && nuevaNota === (inc.Notas_Admin || '')) {
     cerrarModalNotaIncidencia();
@@ -3357,13 +3392,13 @@ function guardarNotaIncidenciaModal() {
       btn.innerHTML = '<iconify-icon icon="mdi:check"></iconify-icon> Guardar';
       
       if (res.exito) {
-        const index = incidenciasActuales.findIndex(i => i.ID_Incidencia === incidenciaIdActual);
+        const index = incidenciasActuales.findIndex(i => i.ID_Incidencia === id);
         if (index !== -1) incidenciasActuales[index].Notas_Admin = nuevaNota;
         
-        const indexTodas = todasLasIncidencias.findIndex(i => i.ID_Incidencia === incidenciaIdActual);
+        const indexTodas = todasLasIncidencias.findIndex(i => i.ID_Incidencia === id);
         if (indexTodas !== -1) todasLasIncidencias[indexTodas].Notas_Admin = nuevaNota;
         
-        cerrarModalNotaIncidencia();
+        if (incidenciaIdActual === id) cerrarModalNotaIncidencia();
         renderIncidencias();
         showToast('success', 'Nota guardada correctamente');
       } else {
@@ -3375,7 +3410,7 @@ function guardarNotaIncidenciaModal() {
       btn.innerHTML = '<iconify-icon icon="mdi:check"></iconify-icon> Guardar';
       showToast('error', 'Error de conexión');
     })
-    .backend_actualizarIncidencia(incidenciaIdActual, 'EDITAR_NOTA', nuevaNota);
+    .backend_actualizarIncidencia(id, 'EDITAR_NOTA', nuevaNota);
 }
 
 

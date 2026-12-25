@@ -21,11 +21,18 @@
 - Una recurrencia directa que no puede generar ninguna reserva da error en vez de quedar registrada vacía.
 - Aprobar una solicitud recurrente ya no crea reservas de fechas pasadas ni en tramos bloqueados.
 - Cambiar el ID de un tramo actualiza también las reservas y solicitudes recurrentes que lo usan.
-- El enlace de cancelación del email pide confirmación (antes cancelaba solo con abrirlo).
+- Los enlaces de los emails (cancelar, aprobar alta, aprobar recurrente) piden confirmación: antes actuaban solo con abrirse.
+- Si un administrador cambia el horario mientras alguien reserva, se avisa en vez de guardar una reserva en un tramo que ya no existe. El ID de un recurso ya guardado no se puede cambiar.
+- *Mis reservas* se actualiza también con lo hecho desde otro dispositivo. Cancelar una recurrencia entera respeta `horas_cancelacion`, y no se pueden cancelar reservas ya pasadas.
+- Los tramos sin la antelación mínima o más allá del límite de días ya no aparecen como disponibles.
+- Recurrentes: las creadas sobre un recurso en mantenimiento conservan la cantidad, el administrador ve las unidades pedidas y no se admite una fecha de fin pasada.
+- Incidencias: ya no pueden quedar en un recurso distinto del elegido, ni la nota de una aparecer en otra.
+- Una casilla de Config vacía usa el valor por defecto (antes podía bloquear las reservas).
 - La instalación nunca borra ni sobrescribe hojas con datos.
 
 ### Seguridad
 - Consultar la disponibilidad exige ser usuario autorizado; aprobar o listar recurrentes, ser administrador.
+- Las notas de las reservas de otros profesores ya no se envían al navegador.
 - Corregida una inyección de código posible desde las incidencias, y las notas que empiezan por `=` se guardan como texto.
 
 ### Limpieza
