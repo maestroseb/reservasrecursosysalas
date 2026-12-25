@@ -1134,6 +1134,11 @@ function guardarCambiosRecursos() {
     alExito: () => {
       // ✅ SINCRONIZAR con globalState (para la vista de usuario)
       if (typeof globalState !== 'undefined') globalState.recursos = JSON.parse(JSON.stringify(enviado));
+      // Los recién creados ya están guardados: su ID deja de poder cambiarse (sin repintar, por si se está escribiendo)
+      const guardados = new Set(enviado.map(r => String(r.id_recurso)));
+      document.querySelectorAll('#tablaRecursosBody input[placeholder="ID"]').forEach(el => {
+        if (guardados.has(el.value)) el.readOnly = true;
+      });
       if (typeof window.recargarDatosApp === 'function') window.recargarDatosApp();
     },
     alFallo: () => { AdminState.recursosOriginales = previos; checkRecursosChanges(); }
@@ -4764,6 +4769,7 @@ async function cargarConflictosRecurso(idRecurso) {
   const spinnerAdmin = document.getElementById('spinnerConflictosAdmin');
 
   if (!idRecurso) {
+    if (spinnerAdmin) spinnerAdmin.classList.add('hidden'); // la respuesta pendiente se va a descartar
     conflictosRecurrenteAdmin = { recurrenciasOcupadas: [], nodisponibles: [] };
     generarMatrizRecurrenteAdmin();
     return;
@@ -4792,7 +4798,11 @@ async function cargarConflictosRecurso(idRecurso) {
   }
 
   // Ya se ha elegido otro recurso: su propia respuesta pintará la matriz
-  if (document.getElementById('recDirectaRecurso')?.value !== String(idRecurso)) return;
+  const elegido = document.getElementById('recDirectaRecurso')?.value;
+  if (elegido !== String(idRecurso)) {
+    if (!elegido && spinnerAdmin) spinnerAdmin.classList.add('hidden');
+    return;
+  }
   conflictosRecurrenteAdmin = conflictos;
 
   // Ocultar spinner
