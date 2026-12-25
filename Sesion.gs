@@ -104,14 +104,14 @@ function solicitarCodigoAcceso(emailEntrada) {
     return { success: false, error: 'Escribe un correo electrónico válido.' };
   }
 
-  const dominios = String(getConfigValue('dominios_acceso', '') || '')
+  const dominios = String(getConfigValue_('dominios_acceso', '') || '')
     .split(',').map(d => d.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
   if (dominios.length && dominios.indexOf(email.split('@')[1]) === -1) {
     return { success: false, error: 'Este centro solo admite correos de: ' + dominios.join(', ') };
   }
 
   const cache = CacheService.getScriptCache();
-  const registrado = checkUserAuthorization(email).isAuthorized;
+  const registrado = checkUserAuthorization_(email).isAuthorized;
   const ahora = new Date();
   const claveHora = (registrado ? 'OTPGR_' : 'OTPGN_') + Utilities.formatDate(ahora, 'UTC', 'yyyyMMddHH');
   const claveDia = 'OTPGND_' + Utilities.formatDate(ahora, 'UTC', 'yyyyMMdd');
@@ -140,7 +140,7 @@ function solicitarCodigoAcceso(emailEntrada) {
     cache.put('OTP_' + email, JSON.stringify({ h: firmarTexto_('otp|' + email + '|' + codigo), n: 0 }), MINUTOS_CODIGO * 60);
     cache.put('OTPN_' + email, String(envios + 1), 15 * 60);
     cache.put(claveHora, String(enHora + 1), 3600);
-    if (!registrado) cache.put(claveDia, String(enDia + 1), 86400);
+    if (!registrado) cache.put(claveDia, String(enDia + 1), 21600);
   } finally {
     lock.releaseLock();
   }
@@ -185,7 +185,7 @@ function verificarCodigoAcceso(emailEntrada, codigoEntrada) {
       datos.n++;
       cache.put('OTP_' + email, JSON.stringify(datos), MINUTOS_CODIGO * 60);
       const fallos = Number(cache.get('OTPF_' + email) || 0) + 1;
-      cache.put('OTPF_' + email, String(fallos), 86400);
+      cache.put('OTPF_' + email, String(fallos), 21600);
       if (fallos >= MAX_FALLOS_DIA) cache.remove('OTP_' + email);
       return { success: false, error: `Código incorrecto (quedan ${Math.max(0, MAX_INTENTOS_CODIGO - datos.n)} intentos).` };
     }
@@ -213,7 +213,7 @@ function canjearTokenPorTicket(token) {
  */
 function funcionesPasarela_() {
   return {
-    actualizarMotivoRecurrencia, adminCancelarReserva, aprobarSolicitudRecurrente,
+    actualizarMotivoRecurrencia, adminCancelarReserva, aprobarSolicitudRecurrente, aprobarSolicitudesRecurrentes,
     backend_actualizarIncidencia, backend_toggleMantenimiento, cancelarGrupoRecurrente,
     cancelarRecurrenciaAprobada, cancelarReservaCliente, cargarDisponibilidadRecurso,
     crearNuevaReserva, crearRecurrenteDirecta, crearReservasMultitramo, crearSolicitudRecurrente,

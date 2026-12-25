@@ -86,3 +86,6 @@ Con *Ejecutar como: Usuario que implementa*, Google **solo** facilita el email d
 - Reglas CSS duplicadas unificadas sin cambio visual; foco visible con teclado (`:focus-visible`).
 
 ### Pendiente / a decidir
+
+## ✅ Revisión v1.7.0 — velocidad, errores y limpieza
+Detalle en `CHANGELOG.md`.

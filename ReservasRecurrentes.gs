@@ -113,6 +113,39 @@ function normalizarCantidadRecurrente_(recurso, cantidad) {
   return n;
 }
 
+// Marca una solicitud como resuelta (estado, fecha, administrador y nota)
+function resolverSolicitud_(sheet, fila, estado, resolutor, nota) {
+  sheet.getRange(fila, COLS_SOLICITUDES.ESTADO + 1).setValue(estado);
+  sheet.getRange(fila, COLS_SOLICITUDES.FECHA_RESOLUCION + 1, 1, 3).setValues([[new Date(), resolutor, textoSeguro_(nota || '')]]);
+}
+
+// Borra filas agrupando las contiguas: las de una recurrencia suelen estar juntas y así
+// decenas de borrados se quedan en uno. "filas" debe venir de mayor a menor.
+function borrarFilas_(sheet, filas) {
+  let i = 0;
+  while (i < filas.length) {
+    let j = i;
+    while (j + 1 < filas.length && filas[j + 1] === filas[j] - 1) j++;
+    sheet.deleteRows(filas[j], j - i + 1);
+    i = j + 1;
+  }
+}
+
+const DIAS_LETRA_ = { L: 'Lunes', M: 'Martes', X: 'Miércoles', J: 'Jueves', V: 'Viernes', S: 'Sábado', D: 'Domingo' };
+
+// "L:T001,L:T002,M:T001" (o el formato antiguo "L,M") -> "Lunes, Martes"
+function diasLegibles_(dias) {
+  const nombres = String(dias || '').split(',').map(x => x.split(':')[0].trim().toUpperCase())
+    .filter(d => DIAS_LETRA_[d]).map(d => DIAS_LETRA_[d]);
+  return [...new Set(nombres)].join(', ');
+}
+
+// Nombres de los tramos incluidos en "L:T001,M:T002"; en el formato antiguo, el nombre guardado
+function tramosLegibles_(dias, nombreGuardado) {
+  const ids = [...new Set(String(dias || '').split(',').map(x => (x.split(':')[1] || '').trim()).filter(Boolean))];
+  return ids.length ? obtenerNombresTramos_(ids).join(', ') : String(nombreGuardado || '');
+}
+
 /* ============================================
    CREAR SOLICITUD (USUARIO)
    ============================================ */
@@ -153,29 +186,25 @@ function crearSolicitudRecurrente(datos) {
     }
 
     const userEmail = emailActual_();
-    if (!userEmail) throw new Error('No se pudo obtener el email del usuario');
+    const auth = checkUserAuthorization_(userEmail);
+    if (!auth.isAuthorized) throw new Error('No tienes acceso al sistema.');
 
-    // Obtener datos adicionales
-    const ss = getDB();
-    const recursos = sheetToObjects(ss.getSheetByName(SHEETS.RECURSOS));
+    const { recursos, tramos } = getDatosEstaticos_();
     const recurso = recursos.find(r => String(r.id_recurso) === String(datos.id_recurso));
     if (!recurso) throw new Error('Recurso no encontrado');
 
-    const tramos = sheetToObjects(ss.getSheetByName(SHEETS.TRAMOS));
     const tramosMap = {};
     tramos.forEach(t => { tramosMap[t.id_tramo] = t; });
 
     // Verificar que todos los tramos existen
     for (const sel of seleccionesNormalizadas) {
+      if (!/^[LMXJVSD]$/.test(sel.dia)) throw new Error('Día no válido');
       if (!tramosMap[sel.id_tramo]) {
         throw new Error('Tramo no encontrado: ' + sel.id_tramo);
       }
     }
 
-    // Obtener nombre del usuario
-    const usuarios = sheetToObjects(ss.getSheetByName(SHEETS.USUARIOS));
-    const usuario = usuarios.find(u => u.email_usuario && u.email_usuario.toLowerCase() === userEmail.toLowerCase());
-    const nombreUsuario = usuario ? (usuario.nombre_completo || userEmail) : userEmail;
+    const nombreUsuario = getDatosEstaticos_().usuariosMap[userEmail.toLowerCase()] || auth.userName || userEmail;
 
     // Generar ID único
     const idSolicitud = 'SOL-' + Utilities.getUuid().substring(0, 8).toUpperCase();
@@ -198,6 +227,7 @@ function crearSolicitudRecurrente(datos) {
     // Fecha de inicio (hoy o la especificada)
     const fechaInicio = datos.fecha_inicio ? new Date(datos.fecha_inicio) : new Date();
     const fechaFin = new Date(datos.fecha_fin);
+    if (!(fechaFin.getTime() >= new Date().setHours(0, 0, 0, 0))) throw new Error('La fecha de finalización ya ha pasado');
 
     // Crear fila
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
@@ -212,7 +242,7 @@ function crearSolicitudRecurrente(datos) {
       tramoNombreGuardar,
       fechaInicio,
       fechaFin,
-      datos.motivo.trim(),
+      textoSeguro_(datos.motivo.trim()),
       'Pendiente',
       new Date(),
       '',
@@ -223,13 +253,6 @@ function crearSolicitudRecurrente(datos) {
 
     sheet.appendRow(nuevaFila);
 
-    // Formatear info de tramos para el email
-    const infoTramos = seleccionesNormalizadas.map(s => {
-      const t = tramosMap[s.id_tramo];
-      const diasNombres = { 'L': 'Lunes', 'M': 'Martes', 'X': 'Miércoles', 'J': 'Jueves', 'V': 'Viernes' };
-      return `${diasNombres[s.dia] || s.dia}: ${t.nombre_tramo} (${t.hora_inicio}-${t.hora_fin})`;
-    }).join('\n');
-
     // Enviar email al admin
     enviarEmailNuevaSolicitudRecurrente_({
       id: idSolicitud,
@@ -238,7 +261,6 @@ function crearSolicitudRecurrente(datos) {
       email: userEmail,
       dias: seleccionesStr,
       tramo: tramoNombreGuardar,
-      infoTramos: infoTramos,
       fechaInicio: fechaInicio,
       fechaFin: fechaFin,
       motivo: datos.motivo,
@@ -272,6 +294,7 @@ function crearSolicitudRecurrente(datos) {
  */
 function getSolicitudesRecurrentes(filtroEstado) {
   try {
+    if (!isUserAdmin()) return { success: false, error: 'No tienes permisos de administrador' };
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
     if (!sheet || sheet.getLastRow() < 2) {
       return { success: true, solicitudes: [] };
@@ -302,7 +325,8 @@ function getSolicitudesRecurrentes(filtroEstado) {
       fecha_solicitud: serializarFecha(row[COLS_SOLICITUDES.FECHA_SOLICITUD]),
       fecha_resolucion: serializarFecha(row[COLS_SOLICITUDES.FECHA_RESOLUCION]),
       admin_resolutor: String(row[COLS_SOLICITUDES.ADMIN_RESOLUTOR] || ''),
-      notas_admin: String(row[COLS_SOLICITUDES.NOTAS_ADMIN] || '')
+      notas_admin: String(row[COLS_SOLICITUDES.NOTAS_ADMIN] || ''),
+      cantidad: parseInt(row[COLS_SOLICITUDES.CANTIDAD], 10) || 1
     })).filter(s => s.id_solicitud); // Filtrar filas vacías
 
     // Filtrar por estado si se especifica
@@ -334,16 +358,56 @@ function getSolicitudesRecurrentes(filtroEstado) {
  * @param {string} notasAdmin - Notas opcionales del admin
  */
 function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
+  const lote = aprobarLote_([idSolicitud], notasAdmin);
+  return lote.success ? lote.resultados[0] : lote;
+}
+
+// Aprueba varias solicitudes en una sola llamada
+function aprobarSolicitudesRecurrentes(ids) {
+  const lote = aprobarLote_(Array.isArray(ids) ? ids : [], '');
+  if (lote.success) lote.resultados.forEach((r, i) => { r.id_solicitud = ids[i]; });
+  return lote;
+}
+
+// Todas con un solo bloqueo, una lectura de cada hoja y una escritura de Reservas.
+// Cada solicitud tiene en cuenta los huecos que han ocupado las anteriores.
+function aprobarLote_(ids, notasAdmin) {
+  if (!isUserAdmin()) return { success: false, error: 'No tienes permisos de administrador' };
+  const lote = conLockScript_(() => {
+    try {
+      const sheet = getOrCreateSheetSolicitudesRecurrentes();
+      const ctx = { data: sheet.getDataRange().getValues(), reservas: getActiveReservations_(), filas: [], resueltas: [] };
+      const resultados = ids.map(id => aprobarSolicitudSinLock_(id, notasAdmin, ctx));
+
+      // Primero las reservas: si fallara, ninguna solicitud constaría como aprobada
+      anadirFilas_(getDB().getSheetByName(SHEETS.RESERVAS), ctx.filas);
+      const adminEmail = emailActual_();
+      ctx.resueltas.forEach(fila => resolverSolicitud_(sheet, fila, 'Aprobada', adminEmail, notasAdmin));
+      return { success: true, resultados: resultados };
+    } catch (error) {
+      Logger.log('❌ Error en aprobarLote_: ' + error.message);
+      return { success: false, error: error.message };
+    }
+  });
+
+  // Los emails, ya sin el bloqueo; si uno falla, los demás salen igualmente
+  (lote.resultados || []).forEach(r => {
+    if (!r.datosEmail) return;
+    try {
+      enviarEmailSolicitudAprobada_(r.datosEmail);
+    } catch (e) {
+      Logger.log('⚠️ Error enviando email de aprobación: ' + e.message);
+    }
+    delete r.datosEmail;
+  });
+  return lote;
+}
+
+// ctx: datos compartidos por el lote (ver aprobarLote_). No escribe: deja anotado lo que hay que guardar
+function aprobarSolicitudSinLock_(idSolicitud, notasAdmin, ctx) {
   try {
     Logger.log('✅ Aprobando solicitud: ' + idSolicitud);
-
-    if (!isUserAdmin()) {
-      return { success: false, error: 'No tienes permisos de administrador' };
-    }
-
-    const adminEmail = emailActual_();
-    const sheet = getOrCreateSheetSolicitudesRecurrentes();
-    const data = sheet.getDataRange().getValues();
+    const data = ctx.data;
 
     // Buscar la solicitud
     let filaIndex = -1;
@@ -375,7 +439,7 @@ function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
     if (solicitud.estado !== 'Pendiente') throw new Error('Esta solicitud ya fue procesada');
 
     // Generar las reservas
-    const resultado = generarReservasDesdeRecurrente_(solicitud);
+    const resultado = generarReservasDesdeRecurrenteSinLock_(solicitud, ctx);
 
     if (!resultado.success) {
       throw new Error(resultado.error || 'Error al generar reservas');
@@ -387,33 +451,14 @@ function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
       throw new Error(
         'No se pudo generar ninguna reserva. ' +
         (saltadas.length > 0
-          ? `${saltadas.length} fecha(s) ya estaban ocupadas (posiblemente por reservas previas sin cancelar correctamente). ` +
-            'Revisa la hoja Reservas y elimina filas huérfanas de recurrencias anteriores.'
+          ? `${saltadas.length} sesiones ya estaban ocupadas o bloqueadas en Disponibilidad. ` +
+            'Revisa las reservas existentes y los bloqueos del recurso.'
           : 'Verifica que el rango de fechas incluya días futuros con los tramos seleccionados.')
       );
     }
 
-    // Actualizar estado de la solicitud
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ESTADO + 1).setValue('Aprobada');
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.FECHA_RESOLUCION + 1).setValue(new Date());
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ADMIN_RESOLUTOR + 1).setValue(adminEmail);
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.NOTAS_ADMIN + 1).setValue(notasAdmin || '');
-
-    // Purgar caché
-    if (typeof purgarCache === 'function') purgarCache();
-
-    // Enviar email al usuario
-    enviarEmailSolicitudAprobada_({
-      email: solicitud.email_usuario,
-      nombre: solicitud.nombre_usuario,
-      recurso: solicitud.nombre_recurso,
-      dias: solicitud.dias_semana,
-      tramo: solicitud.nombre_tramo,
-      fechaFin: solicitud.fecha_fin,
-      reservasCreadas: resultado.reservasCreadas,
-      fechasSaltadas: resultado.fechasSaltadas,
-      notas: notasAdmin
-    });
+    ctx.resueltas.push(filaIndex);
+    data[filaIndex - 1][COLS_SOLICITUDES.ESTADO] = 'Aprobada'; // por si el id viniera repetido
 
     Logger.log(`✅ Solicitud ${idSolicitud} aprobada. ${resultado.reservasCreadas} reservas creadas.`);
 
@@ -422,7 +467,18 @@ function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
       message: `Solicitud aprobada. Se han creado ${resultado.reservasCreadas} reservas.`,
       reservasCreadas: resultado.reservasCreadas,
       fechasSaltadas: resultado.fechasSaltadas,
-      reservas: resultado.reservas || []
+      reservas: resultado.reservas || [],
+      datosEmail: {
+        email: solicitud.email_usuario,
+        nombre: solicitud.nombre_usuario,
+        recurso: solicitud.nombre_recurso,
+        dias: solicitud.dias_semana,
+        tramo: solicitud.nombre_tramo,
+        fechaFin: solicitud.fecha_fin,
+        reservasCreadas: resultado.reservasCreadas,
+        fechasSaltadas: resultado.fechasSaltadas,
+        notas: notasAdmin
+      }
     };
 
   } catch (error) {
@@ -437,6 +493,16 @@ function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
  * @param {string} motivoRechazo - Motivo del rechazo
  */
 function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
+  // Con el mismo bloqueo que aprobar: si coinciden dos administradores, solo vale el primero
+  const res = conLockScript_(() => rechazarSolicitudSinLock_(idSolicitud, motivoRechazo));
+  if (res.datosEmail) {
+    enviarEmailSolicitudRechazada_(res.datosEmail);
+    delete res.datosEmail;
+  }
+  return res;
+}
+
+function rechazarSolicitudSinLock_(idSolicitud, motivoRechazo) {
   try {
     Logger.log('❌ Rechazando solicitud: ' + idSolicitud);
 
@@ -475,24 +541,20 @@ function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
     if (solicitud.estado !== 'Pendiente') throw new Error('Esta solicitud ya fue procesada');
 
     // Actualizar estado
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ESTADO + 1).setValue('Rechazada');
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.FECHA_RESOLUCION + 1).setValue(new Date());
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ADMIN_RESOLUTOR + 1).setValue(adminEmail);
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.NOTAS_ADMIN + 1).setValue(motivoRechazo);
+    resolverSolicitud_(sheet, filaIndex, 'Rechazada', adminEmail, motivoRechazo);
 
-    // Enviar email al usuario
-    enviarEmailSolicitudRechazada_({
-      email: solicitud.email_usuario,
-      nombre: solicitud.nombre_usuario,
-      recurso: solicitud.nombre_recurso,
-      dias: solicitud.dias_semana,
-      tramo: solicitud.nombre_tramo,
-      motivo: motivoRechazo
-    });
-
-    Logger.log('✅ Solicitud ' + idSolicitud + ' rechazada');
-
-    return { success: true, message: 'Solicitud rechazada' };
+    return {
+      success: true,
+      message: 'Solicitud rechazada',
+      datosEmail: {
+        email: solicitud.email_usuario,
+        nombre: solicitud.nombre_usuario,
+        recurso: solicitud.nombre_recurso,
+        dias: solicitud.dias_semana,
+        tramo: solicitud.nombre_tramo,
+        motivo: motivoRechazo
+      }
+    };
 
   } catch (error) {
     Logger.log('❌ Error en rechazarSolicitudRecurrente: ' + error.message);
@@ -506,7 +568,7 @@ function rechazarSolicitudRecurrente(idSolicitud, motivoRechazo) {
 function actualizarMotivoRecurrencia(idSolicitud, motivo) {
   try {
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       return { success: false, error: 'No tienes permisos para esta acción' };
     }
 
@@ -516,7 +578,7 @@ function actualizarMotivoRecurrencia(idSolicitud, motivo) {
     // Buscar la solicitud
     for (let i = 1; i < data.length; i++) {
       if (data[i][COLS_SOLICITUDES.ID_SOLICITUD] === idSolicitud) {
-        sheet.getRange(i + 1, COLS_SOLICITUDES.MOTIVO + 1).setValue(motivo || '');
+        sheet.getRange(i + 1, COLS_SOLICITUDES.MOTIVO + 1).setValue(textoSeguro_(motivo || ''));
         return { success: true };
       }
     }
@@ -539,50 +601,45 @@ function cancelarRecurrenciaAprobada(idSolicitud) {
     Logger.log('🚫 Cancelando recurrencia aprobada: ' + idSolicitud);
 
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
-    const sheet = getOrCreateSheetSolicitudesRecurrentes();
-    const data = sheet.getDataRange().getValues();
-
-    // Buscar la solicitud
-    let filaIndex = -1;
+    // Una sola lectura, ya con el bloqueo: el estado no puede cambiar entre comprobarlo y guardarlo
     let solicitud = null;
+    const resultCancelar = conLockScript_(() => {
+      const sheet = getOrCreateSheetSolicitudesRecurrentes();
+      const data = sheet.getDataRange().getValues();
 
-    for (let i = 1; i < data.length; i++) {
-      if (data[i][COLS_SOLICITUDES.ID_SOLICITUD] === idSolicitud) {
-        filaIndex = i + 1;
-        solicitud = {
-          email_usuario: data[i][COLS_SOLICITUDES.EMAIL_USUARIO],
-          nombre_usuario: data[i][COLS_SOLICITUDES.NOMBRE_USUARIO],
-          nombre_recurso: data[i][COLS_SOLICITUDES.NOMBRE_RECURSO],
-          dias_semana: data[i][COLS_SOLICITUDES.DIAS_SEMANA],
-          nombre_tramo: data[i][COLS_SOLICITUDES.NOMBRE_TRAMO],
-          fecha_inicio: data[i][COLS_SOLICITUDES.FECHA_INICIO],
-          fecha_fin: data[i][COLS_SOLICITUDES.FECHA_FIN],
-          estado: data[i][COLS_SOLICITUDES.ESTADO]
-        };
-        break;
+      // Buscar la solicitud
+      let filaIndex = -1;
+
+      for (let i = 1; i < data.length; i++) {
+        if (data[i][COLS_SOLICITUDES.ID_SOLICITUD] === idSolicitud) {
+          filaIndex = i + 1;
+          solicitud = {
+            email_usuario: data[i][COLS_SOLICITUDES.EMAIL_USUARIO],
+            nombre_usuario: data[i][COLS_SOLICITUDES.NOMBRE_USUARIO],
+            nombre_recurso: data[i][COLS_SOLICITUDES.NOMBRE_RECURSO],
+            dias_semana: data[i][COLS_SOLICITUDES.DIAS_SEMANA],
+            nombre_tramo: data[i][COLS_SOLICITUDES.NOMBRE_TRAMO],
+            fecha_inicio: data[i][COLS_SOLICITUDES.FECHA_INICIO],
+            fecha_fin: data[i][COLS_SOLICITUDES.FECHA_FIN],
+            estado: data[i][COLS_SOLICITUDES.ESTADO]
+          };
+          break;
+        }
       }
-    }
 
-    if (!solicitud) throw new Error('Solicitud no encontrada');
-    if (solicitud.estado !== 'Aprobada') throw new Error('Solo se pueden cancelar solicitudes aprobadas');
+      if (!solicitud) return { success: false, error: 'Solicitud no encontrada' };
+      if (solicitud.estado !== 'Aprobada') return { success: false, error: 'Solo se pueden cancelar solicitudes aprobadas' };
 
-    // Actualizar estado a Cancelada
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ESTADO + 1).setValue('Cancelada');
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.ADMIN_RESOLUTOR + 1).setValue(adminEmail);
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.FECHA_RESOLUCION + 1).setValue(new Date());
-    sheet.getRange(filaIndex, COLS_SOLICITUDES.NOTAS_ADMIN + 1).setValue('Cancelada por administrador');
-
-    // Cancelar reservas futuras
-    const resultCancelar = cancelarGrupoRecurrente(idSolicitud);
-
-    // Purgar caché
-    if (typeof purgarCache === 'function') purgarCache();
-
-    Logger.log(`✅ Recurrencia cancelada: ${resultCancelar.canceladas || 0} reservas eliminadas`);
+      // Primero las reservas: si algo falla, la recurrencia sigue constando como aprobada
+      const r = cancelarGrupoRecurrenteSinLock_(idSolicitud, true);
+      if (r.success) resolverSolicitud_(sheet, filaIndex, 'Cancelada', adminEmail, 'Cancelada por administrador');
+      return r;
+    });
+    if (!resultCancelar.success) throw new Error(resultCancelar.error);
 
     // Notificar al usuario
     try {
@@ -607,49 +664,9 @@ function cancelarRecurrenciaAprobada(idSolicitud) {
  * Envía email notificando la cancelación/revocación de una recurrencia
  */
 function enviarEmailCancelacionRecurrente_(solicitud, numReservas) {
-  Logger.log('📧 Preparando email de revocación...');
-  Logger.log('📧 Datos de solicitud: ' + JSON.stringify(solicitud));
-
-  // Obtener título de la app de forma segura (igual que en email de aprobación)
-  let tituloApp = 'Sistema de Reservas';
-  try {
-    const config = getConfiguracion();
-    if (config && config.TITULO_APP) {
-      tituloApp = config.TITULO_APP;
-    }
-  } catch (e) {
-    Logger.log('⚠️ No se pudo obtener configuración, usando título por defecto');
-  }
-
-  // Formatear días y tramos
-  const diasMap = { 'L': 'Lunes', 'M': 'Martes', 'X': 'Miércoles', 'J': 'Jueves', 'V': 'Viernes', 'S': 'Sábado', 'D': 'Domingo' };
-  const diasSemanaStr = solicitud.dias_semana || '';
-  let diasDisplay = '';
-  let tramosDisplay = solicitud.nombre_tramo || '';
-
-  if (diasSemanaStr.includes(':')) {
-    // Formato nuevo: "L:T001,M:T002,X:T001"
-    const diasSet = new Set();
-    const tramosSet = new Set();
-
-    diasSemanaStr.split(',').forEach(item => {
-      const [d, t] = item.trim().split(':');
-      if (d && diasMap[d.toUpperCase()]) diasSet.add(diasMap[d.toUpperCase()]);
-      if (t) tramosSet.add(t);
-    });
-
-    diasDisplay = Array.from(diasSet).join(', ');
-
-    // Obtener nombres de tramos desde la tabla
-    if (tramosSet.size > 0) {
-      const tramosIds = Array.from(tramosSet);
-      const tramosNombres = obtenerNombresTramos(tramosIds);
-      tramosDisplay = tramosNombres.join(', ');
-    }
-  } else {
-    // Formato antiguo
-    diasDisplay = diasSemanaStr.split(',').map(d => diasMap[d.trim().toUpperCase()] || d.trim()).join(', ');
-  }
+  const tituloApp = getAppConfig().appName;
+  const diasDisplay = diasLegibles_(solicitud.dias_semana);
+  const tramosDisplay = tramosLegibles_(solicitud.dias_semana, solicitud.nombre_tramo);
 
   // Formatear fechas
   const formatFecha = (f) => {
@@ -667,13 +684,13 @@ function enviarEmailCancelacionRecurrente_(solicitud, numReservas) {
       <div style="background: #fef2f2; padding: 15px; border-radius: 8px; margin: 15px 0; border-left: 4px solid #dc2626;">
         <p style="margin: 5px 0;"><strong>Recurso:</strong> ${escHtml_(solicitud.nombre_recurso || '')}</p>
         <p style="margin: 5px 0;"><strong>Días:</strong> ${diasDisplay}</p>
-        <p style="margin: 5px 0;"><strong>Tramos:</strong> ${tramosDisplay}</p>
+        <p style="margin: 5px 0;"><strong>Tramos:</strong> ${escHtml_(tramosDisplay)}</p>
         <p style="margin: 5px 0;"><strong>Periodo:</strong> ${formatFecha(solicitud.fecha_inicio)} - ${formatFecha(solicitud.fecha_fin)}</p>
         <p style="margin: 5px 0;"><strong>Reservas eliminadas:</strong> ${numReservas}</p>
       </div>
       <p>Si tienes alguna duda, contacta con el administrador.</p>
       <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
-      <p style="color: #6b7280; font-size: 12px;">${tituloApp}</p>
+      <p style="color: #6b7280; font-size: 12px;">${escHtml_(tituloApp)}</p>
     </div>
   `;
 
@@ -697,29 +714,12 @@ function enviarEmailCancelacionRecurrente_(solicitud, numReservas) {
 /**
  * Obtiene los nombres de tramos a partir de sus IDs
  */
-function obtenerNombresTramos(tramosIds) {
-  try {
-    const ss = getDB();
-    const sheetTramos = ss.getSheetByName(SHEETS.TRAMOS);
-    if (!sheetTramos) return tramosIds;
-
-    const data = sheetTramos.getDataRange().getValues();
-    const headers = data[0].map(h => h.toString().toLowerCase().trim());
-    const idCol = headers.indexOf('id_tramo');
-    const nombreCol = headers.indexOf('nombre_tramo');
-
-    if (idCol === -1 || nombreCol === -1) return tramosIds;
-
-    const tramosMap = {};
-    for (let i = 1; i < data.length; i++) {
-      tramosMap[data[i][idCol]] = data[i][nombreCol];
-    }
-
-    return tramosIds.map(id => tramosMap[id] || id);
-  } catch (e) {
-    Logger.log('⚠️ Error obteniendo nombres de tramos: ' + e.message);
-    return tramosIds;
-  }
+function obtenerNombresTramos_(tramosIds) {
+  const tramos = getDatosEstaticos_().tramos;
+  return tramosIds.map(id => {
+    const t = tramos.find(x => String(x.id_tramo).trim() === String(id).trim());
+    return t ? t.nombre_tramo : id;
+  });
 }
 
 /* ============================================
@@ -738,7 +738,8 @@ function generarReservasDesdeRecurrente_(solicitud) {
   return conLockScript_(() => generarReservasDesdeRecurrenteSinLock_(solicitud));
 }
 
-function generarReservasDesdeRecurrenteSinLock_(solicitud) {
+// ctx (opcional, ver aprobarLote_): usa sus reservas ya leídas y le deja las filas en vez de escribirlas
+function generarReservasDesdeRecurrenteSinLock_(solicitud, ctx) {
   try {
     const ss = getDB();
     const sheetReservas = ss.getSheetByName(SHEETS.RESERVAS);
@@ -788,10 +789,27 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
     const fechaFin = new Date(solicitud.fecha_fin);
 
     // Obtener reservas existentes para verificar disponibilidad
-    const reservasExistentes = getActiveReservations_();
+    const ocupacion = {}; // "fecha|tramo" -> unidades ocupadas de este recurso
+    (ctx ? ctx.reservas : getActiveReservations_()).forEach(r => {
+      if (String(r.id_recurso) !== String(solicitud.id_recurso)) return;
+      const k = r.fecha + '|' + String(r.id_tramo);
+      ocupacion[k] = (ocupacion[k] || 0) + r.cantidad;
+    });
+
+    // Casillas bloqueadas en Disponibilidad ("1|T001" = lunes, T001)
+    const bloqueadas = new Set(getBloqueos_()
+      .filter(b => b.id_recurso.toLowerCase() === String(solicitud.id_recurso).trim().toLowerCase())
+      .map(b => b.dia_semana + '|' + b.id_tramo));
 
     // Recursos agrupados (carros...): se comprueban las UNIDADES libres, no solo si hay alguna reserva
-    const recursoRec = getDatosEstaticos_().recursos.find(r => String(r.id_recurso) === String(solicitud.id_recurso));
+    // (los datos estáticos solo tienen los activos: uno en mantenimiento se busca en la hoja)
+    const esEste = r => String(r.id_recurso).trim() === String(solicitud.id_recurso).trim();
+    const { recursos, tramos } = getDatosEstaticos_();
+    const recursoRec = recursos.find(esEste) || sheetToObjects(ss.getSheetByName(SHEETS.RECURSOS)).find(esEste);
+    if (!recursoRec) throw new Error('El recurso ya no existe');
+    const inicioTramo = {}; // id -> "HH:mm"
+    tramos.forEach(t => { inicioTramo[String(t.id_tramo).trim()] = ('0' + String(t.hora_inicio || '')).slice(-5); });
+    const ahora = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
     const agrupado = esRecursoAgrupado_(recursoRec);
     const capacidadRec = agrupado ? (parseInt(recursoRec.capacidad, 10) || 1) : 1;
     const cantidadRec = agrupado ? Math.max(1, parseInt(solicitud.cantidad, 10) || 1) : 1;
@@ -813,7 +831,8 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
     Logger.log(`[generarReservas] diasSeleccionados: ${JSON.stringify(diasSeleccionados)}`);
 
     // Iterar desde fecha inicio hasta fecha fin
-    let fechaActual = new Date(fechaInicio);
+    // (nunca antes de hoy: la solicitud puede aprobarse después de su fecha de inicio)
+    let fechaActual = new Date(Math.max(fechaInicio.getTime(), Date.now()));
     fechaActual.setHours(0, 0, 0, 0);
 
     while (fechaActual <= fechaFin) {
@@ -825,19 +844,18 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
         const tramosParaEsteDia = seleccionesMap[diaLetra]; // Array de tramos
 
         for (const tramoActual of tramosParaEsteDia) {
+          const inicio = inicioTramo[String(tramoActual).trim()];
+          if (inicio === undefined) throw new Error('El tramo ' + tramoActual + ' ya no existe');
+          if (inicio.length === 5 && fechaISO + ' ' + inicio < ahora) continue; // el de hoy ya ha empezado
           // Verificar si ya hay reservas para ese recurso/fecha/tramo
-          const reservasHueco = reservasExistentes.filter(r =>
-            String(r.id_recurso) === String(solicitud.id_recurso) &&
-            r.fecha === fechaISO &&
-            String(r.id_tramo) === String(tramoActual)
-          );
-          const unidadesOcupadas = reservasHueco.reduce((t, r) => t + (parseInt(r.cantidad, 10) || 1), 0);
+          const unidadesOcupadas = ocupacion[fechaISO + '|' + String(tramoActual)] || 0;
           const yaReservado = agrupado
             ? (unidadesOcupadas + cantidadRec > capacidadRec)
-            : reservasHueco.length > 0;
+            : unidadesOcupadas > 0;
 
-          if (yaReservado) {
-            Logger.log(`[generarReservas] SALTADA: ${fechaISO} ${diaLetra}:${tramoActual} (ya reservado)`);
+          if (bloqueadas.has((diaSemana || 7) + '|' + String(tramoActual).trim())) {
+            fechasSaltadas.push(fechaISO + ' (' + tramoActual + ', bloqueado)');
+          } else if (yaReservado) {
             fechasSaltadas.push(fechaISO + ' (' + tramoActual + ')');
           } else {
             // Generar ID único para la reserva
@@ -848,8 +866,7 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
             const fechaReserva = new Date(fechaISO + 'T12:00:00Z');
 
             // Crear fila de reserva
-            const numCols = sheetReservas.getLastColumn();
-            const nuevaFila = new Array(numCols).fill('');
+            const nuevaFila = new Array(headersReservas.length).fill('');
 
             if (headerMap['id_reserva'] !== undefined) nuevaFila[headerMap['id_reserva']] = idReserva;
             if (headerMap['id_recurso'] !== undefined) nuevaFila[headerMap['id_recurso']] = solicitud.id_recurso;
@@ -878,7 +895,6 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
               ID_Solicitud_Recurrente: String(solicitud.id_solicitud)
             });
             reservasCreadas++;
-            Logger.log(`[generarReservas] CREADA: ${fechaISO} ${diaLetra}:${tramoActual} → ${idReserva}`);
           }
         }
       }
@@ -888,7 +904,10 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
     }
 
     // Insertar todas las reservas de una vez
-    if (nuevasReservas.length > 0) {
+    if (ctx) {
+      ctx.filas.push(...nuevasReservas);
+      reservasObjetos.forEach(r => ctx.reservas.push({ id_recurso: r.ID_Recurso, fecha: r.Fecha, id_tramo: r.ID_Tramo, cantidad: r.Cantidad }));
+    } else {
       anadirFilas_(sheetReservas, nuevasReservas);
     }
 
@@ -920,12 +939,16 @@ function cancelarGrupoRecurrente(idSolicitud) {
   return conLockScript_(() => cancelarGrupoRecurrenteSinLock_(idSolicitud));
 }
 
-function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
+// sinResolver: quien llama ya se encarga de marcar la solicitud como cancelada
+function cancelarGrupoRecurrenteSinLock_(idSolicitud, sinResolver) {
   try {
     Logger.log('🗑️ Eliminando reservas del grupo recurrente: ' + idSolicitud);
 
     const userEmail = emailActual_();
-    let esAdmin = null;
+    const auth = checkUserAuthorization_(userEmail);
+    if (!auth.isAuthorized) throw new Error('No tienes acceso al sistema.');
+    const esAdmin = auth.isAdmin;
+    let fueraDePlazo = 0;
     const ss = getDB();
     const sheetReservas = ss.getSheetByName(SHEETS.RESERVAS);
 
@@ -935,6 +958,7 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
     const colEmail = headers.findIndex(h => h.toString().toLowerCase().includes('email_usuario'));
     const colEstado = headers.findIndex(h => h.toString().toLowerCase() === 'estado');
     const colFecha = headers.findIndex(h => h.toString().toLowerCase() === 'fecha');
+    const colTramo = headers.findIndex(h => h.toString().toLowerCase() === 'id_tramo');
 
     if (colIdSolicitud === -1) {
       throw new Error('La columna id_solicitud_recurrente no existe en la hoja de reservas');
@@ -959,9 +983,14 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
           fechaReserva >= hoy) {
 
         // Verificar que el usuario es el dueño o es admin
-        if (esAdmin === null) esAdmin = checkIfAdmin(userEmail); // una sola lectura de Usuarios
         if (String(emailReserva || '').toLowerCase() !== String(userEmail).toLowerCase() && !esAdmin) {
           continue; // Saltar reservas de otros usuarios si no es admin
+        }
+
+        // Mismo plazo que al cancelar una sola (horas_cancelacion)
+        if (!esAdmin && motivoBloqueoCancelacion_(data[i][colFecha], data[i][colTramo])) {
+          fueraDePlazo++;
+          continue;
         }
 
         // Agregar fila a la lista de eliminación
@@ -970,21 +999,28 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
     }
 
     // Eliminar filas de abajo hacia arriba (ya están ordenadas así)
-    let eliminadas = 0;
-    for (const fila of filasAEliminar) {
-      sheetReservas.deleteRow(fila);
-      eliminadas++;
-    }
+    borrarFilas_(sheetReservas, filasAEliminar);
+    const eliminadas = filasAEliminar.length;
 
-    // Purgar caché
-    if (typeof purgarCache === 'function') purgarCache();
+    // Si no, la recurrencia seguiría "Aprobada" y bloqueando su hueco para otras solicitudes
+    if (eliminadas > 0 && !sinResolver) {
+      const sheetSol = getOrCreateSheetSolicitudesRecurrentes();
+      const dataSol = sheetSol.getDataRange().getValues();
+      const i = dataSol.findIndex((f, n) => n > 0 && String(f[COLS_SOLICITUDES.ID_SOLICITUD]) === String(idSolicitud));
+      if (i > 0 && dataSol[i][COLS_SOLICITUDES.ESTADO] === 'Aprobada' &&
+          (esAdmin || String(dataSol[i][COLS_SOLICITUDES.EMAIL_USUARIO]).toLowerCase() === String(userEmail).toLowerCase())) {
+        resolverSolicitud_(sheetSol, i + 1, 'Cancelada', userEmail, 'Cancelada desde Mis Reservas');
+      }
+    }
 
     Logger.log(`✅ Eliminadas ${eliminadas} reservas del grupo ${idSolicitud}`);
 
     return {
       success: true,
-      message: `Se han eliminado ${eliminadas} reservas futuras`,
-      canceladas: eliminadas
+      message: `Se han eliminado ${eliminadas} reservas futuras` +
+        (fueraDePlazo ? `. ${fueraDePlazo} se mantienen porque ya no están en plazo de cancelación` : ''),
+      canceladas: eliminadas,
+      mantenidas: fueraDePlazo
     };
 
   } catch (error) {
@@ -1010,7 +1046,7 @@ function eliminarTramoDeRecurrenciaSinLock_(idSolicitud, diaLetra, idTramo) {
     Logger.log(`🔧 Eliminando tramo ${diaLetra}:${idTramo} de recurrencia ${idSolicitud}`);
 
     const adminEmail = emailActual_();
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
@@ -1088,9 +1124,7 @@ function eliminarTramoDeRecurrenciaSinLock_(idSolicitud, diaLetra, idTramo) {
       }
     }
 
-    for (const fila of filasAEliminar) {
-      sheetReservas.deleteRow(fila);
-    }
+    borrarFilas_(sheetReservas, filasAEliminar);
 
     Logger.log(`✅ Eliminadas ${filasAEliminar.length} reservas de ${diaLetra}:${idTramo}`);
 
@@ -1099,10 +1133,7 @@ function eliminarTramoDeRecurrenciaSinLock_(idSolicitud, diaLetra, idTramo) {
 
     if (itemsNuevos.length === 0) {
       // No quedan tramos: cancelar la recurrencia completa
-      sheet.getRange(filaIndex, COLS_SOLICITUDES.ESTADO + 1).setValue('Cancelada');
-      sheet.getRange(filaIndex, COLS_SOLICITUDES.ADMIN_RESOLUTOR + 1).setValue(adminEmail);
-      sheet.getRange(filaIndex, COLS_SOLICITUDES.FECHA_RESOLUCION + 1).setValue(new Date());
-      sheet.getRange(filaIndex, COLS_SOLICITUDES.NOTAS_ADMIN + 1).setValue('Cancelada al eliminar último tramo');
+      resolverSolicitud_(sheet, filaIndex, 'Cancelada', adminEmail, 'Cancelada al eliminar último tramo');
       recurrenciaCancelada = true;
       Logger.log('🚫 Recurrencia cancelada: no quedan tramos');
     } else {
@@ -1110,8 +1141,6 @@ function eliminarTramoDeRecurrenciaSinLock_(idSolicitud, diaLetra, idTramo) {
       sheet.getRange(filaIndex, COLS_SOLICITUDES.DIAS_SEMANA + 1).setValue(itemsNuevos.join(','));
       Logger.log(`📝 dias_semana actualizado: ${itemsNuevos.join(',')}`);
     }
-
-    if (typeof purgarCache === 'function') purgarCache();
 
     return {
       success: true,
@@ -1142,7 +1171,7 @@ function crearRecurrenteDirecta(datos) {
     const adminEmail = emailActual_();
 
     // Verificar que es admin
-    if (!checkIfAdmin(adminEmail)) {
+    if (!checkIfAdmin_(adminEmail)) {
       throw new Error('No tienes permisos para esta acción');
     }
 
@@ -1154,43 +1183,27 @@ function crearRecurrenteDirecta(datos) {
     const recurso = recursos.find(r => String(r.id_recurso) === String(datos.id_recurso));
     if (!recurso) throw new Error('Recurso no encontrado');
 
-    const tramos = sheetToObjects(ss.getSheetByName(SHEETS.TRAMOS));
-
     // Formato de dias_semana: "V:T001,V:T002,L:T001" (día:tramo)
     // Extraer el primer tramo para mostrar en la solicitud
     const diasStr = Array.isArray(datos.dias_semana) ? datos.dias_semana.join(',') : (datos.dias_semana || '');
     let primerTramoId = datos.id_tramo || '';
-    let nombreTramo = 'Múltiples tramos';
 
     // Si el formato incluye tramos (nuevo formato: "L:T001,M:T002")
-    if (diasStr.includes(':')) {
-      const primerItem = diasStr.split(',')[0];
-      if (primerItem && primerItem.includes(':')) {
-        primerTramoId = primerItem.split(':')[1];
-      }
-    }
-
-    // Buscar el tramo para obtener el nombre
-    if (primerTramoId) {
-      const tramo = tramos.find(t => String(t.id_tramo) === String(primerTramoId));
-      if (tramo) {
-        nombreTramo = tramo.nombre_tramo;
-      }
-    }
+    if (diasStr.includes(':')) primerTramoId = diasStr.split(',')[0].split(':')[1] || primerTramoId;
+    const nombreTramo = tramosLegibles_(diasStr) || obtenerNombresTramos_([primerTramoId])[0];
 
     // Email del usuario beneficiario (puede ser otro usuario o el admin)
     const emailBeneficiario = datos.email_usuario || adminEmail;
 
     // Obtener nombre del beneficiario
-    const usuarios = sheetToObjects(ss.getSheetByName(SHEETS.USUARIOS));
-    const usuario = usuarios.find(u => u.email_usuario && u.email_usuario.toLowerCase() === emailBeneficiario.toLowerCase());
-    const nombreBeneficiario = usuario ? (usuario.nombre_completo || emailBeneficiario) : emailBeneficiario;
+    const nombreBeneficiario = getDatosEstaticos_().usuariosMap[emailBeneficiario.toLowerCase()] || emailBeneficiario;
 
     // Generar ID
     const idSolicitud = 'SOL-' + Utilities.getUuid().substring(0, 8).toUpperCase();
 
     const fechaInicio = datos.fecha_inicio ? new Date(datos.fecha_inicio) : new Date();
     const fechaFin = new Date(datos.fecha_fin);
+    if (!(fechaFin.getTime() >= new Date().setHours(0, 0, 0, 0))) throw new Error('La fecha de finalización ya ha pasado');
 
     // Crear solicitud ya aprobada
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
@@ -1205,16 +1218,14 @@ function crearRecurrenteDirecta(datos) {
       nombreTramo,
       fechaInicio,
       fechaFin,
-      datos.motivo || 'Creada directamente por administrador',
+      textoSeguro_(datos.motivo || 'Creada directamente por administrador'),
       'Aprobada',
       new Date(),
       new Date(),
       adminEmail,
-      datos.notas_admin || 'Creación directa',
+      textoSeguro_(datos.notas_admin || 'Creación directa'),
       normalizarCantidadRecurrente_(recurso, datos.cantidad)
     ];
-
-    sheet.appendRow(nuevaFila);
 
     // Generar las reservas
     const solicitud = {
@@ -1233,9 +1244,15 @@ function crearRecurrenteDirecta(datos) {
     if (!resultado.success) {
       throw new Error(resultado.error);
     }
+    if (resultado.reservasCreadas === 0) {
+      throw new Error(resultado.fechasSaltadas.length
+        ? 'No se ha creado ninguna reserva: todas las sesiones estaban ocupadas o bloqueadas.'
+        : 'No se ha creado ninguna reserva: revisa las fechas y los tramos elegidos.');
+    }
 
-    // Purgar caché
-    if (typeof purgarCache === 'function') purgarCache();
+    // La recurrencia se registra solo si de verdad ha generado reservas
+    sheet.appendRow(nuevaFila);
+
 
     Logger.log(`✅ Reserva recurrente directa creada: ${resultado.reservasCreadas} reservas`);
 
@@ -1244,6 +1261,7 @@ function crearRecurrenteDirecta(datos) {
       id_solicitud: idSolicitud,
       reservasCreadas: resultado.reservasCreadas,
       fechasSaltadas: resultado.fechasSaltadas,
+      reservas: resultado.reservas || [],
       message: `Reserva recurrente creada. ${resultado.reservasCreadas} reservas generadas.`
     };
 
@@ -1267,6 +1285,7 @@ function crearRecurrenteDirecta(datos) {
  */
 function getConflictosRecurrencia(idRecurso) {
   try {
+    if (!checkUserAuthorization_(emailActual_()).isAuthorized) throw new Error('No tienes acceso al sistema.');
     const ss = getDB();
     const hoy = new Date();
     hoy.setHours(0, 0, 0, 0);
@@ -1344,20 +1363,11 @@ function getConflictosRecurrencia(idRecurso) {
       disponibilidad.forEach(d => {
         if (String(d.id_recurso) !== String(idRecurso)) return;
 
-        // Si Permitido es false/no/0, está bloqueado
-        const permitido = d.permitido;
-        const esBloqueado = permitido === false ||
-                           permitido === 'false' ||
-                           permitido === 'FALSE' ||
-                           permitido === 'No' ||
-                           permitido === 'no' ||
-                           permitido === 'NO' ||
-                           permitido === 0 ||
-                           permitido === '0';
+        const esBloqueado = !estaPermitido_(d.permitido);
 
         if (esBloqueado) {
           const diaRaw = String(d.dia_semana || '').toLowerCase().trim();
-          const dia = diasMap[diaRaw] || diaRaw.toUpperCase().charAt(0);
+          const dia = diasMap[diaRaw.replace(/^\d+\s*/, '')] || diaRaw.toUpperCase().charAt(0);
           const tramo = d.id_tramo;
 
           if (dia && tramo) {
@@ -1394,16 +1404,13 @@ function getConflictosRecurrencia(idRecurso) {
  */
 function enviarEmailNuevaSolicitudRecurrente_(datos) {
   try {
-    const adminEmail = getConfigValue('email_admin', '');
+    const adminEmail = getConfigValue_('email_admin', '');
     if (!adminEmail) {
       Logger.log('⚠️ No hay email de admin configurado');
       return;
     }
 
-    const diasLegibles = datos.dias.split(',').map(d => {
-      const mapa = { 'L': 'Lunes', 'M': 'Martes', 'X': 'Miércoles', 'J': 'Jueves', 'V': 'Viernes', 'S': 'Sábado', 'D': 'Domingo' };
-      return mapa[d.trim().toUpperCase()] || d;
-    }).join(', ');
+    const diasLegibles = diasLegibles_(datos.dias);
 
     const fechaFinFormateada = Utilities.formatDate(new Date(datos.fechaFin), Session.getScriptTimeZone(), 'dd/MM/yyyy');
 
@@ -1429,7 +1436,7 @@ function enviarEmailNuevaSolicitudRecurrente_(datos) {
           </tr>
           <tr style="background: #f3f4f6;">
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Tramo</strong></td>
-            <td style="padding: 10px; border: 1px solid #e5e7eb;">${datos.tramo}</td>
+            <td style="padding: 10px; border: 1px solid #e5e7eb;">${escHtml_(tramosLegibles_(datos.dias, datos.tramo))}</td>
           </tr>
           <tr>
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Hasta</strong></td>
@@ -1471,10 +1478,7 @@ function enviarEmailNuevaSolicitudRecurrente_(datos) {
  */
 function enviarEmailSolicitudAprobada_(datos) {
   try {
-    const diasLegibles = datos.dias.split(',').map(d => {
-      const mapa = { 'L': 'Lunes', 'M': 'Martes', 'X': 'Miércoles', 'J': 'Jueves', 'V': 'Viernes', 'S': 'Sábado', 'D': 'Domingo' };
-      return mapa[d.trim().toUpperCase()] || d;
-    }).join(', ');
+    const diasLegibles = diasLegibles_(datos.dias);
 
     const fechaFinFormateada = Utilities.formatDate(new Date(datos.fechaFin), Session.getScriptTimeZone(), 'dd/MM/yyyy');
 
@@ -1498,7 +1502,7 @@ function enviarEmailSolicitudAprobada_(datos) {
           </tr>
           <tr style="background: #f3f4f6;">
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Tramo</strong></td>
-            <td style="padding: 10px; border: 1px solid #e5e7eb;">${datos.tramo}</td>
+            <td style="padding: 10px; border: 1px solid #e5e7eb;">${escHtml_(tramosLegibles_(datos.dias, datos.tramo))}</td>
           </tr>
           <tr>
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Hasta</strong></td>
@@ -1511,7 +1515,7 @@ function enviarEmailSolicitudAprobada_(datos) {
         </table>
 
         ${datos.fechasSaltadas && datos.fechasSaltadas.length > 0 ? `
-          <p style="color: #f59e0b;">⚠️ Algunas fechas ya estaban reservadas y se han saltado: ${datos.fechasSaltadas.join(', ')}</p>
+          <p style="color: #f59e0b;">⚠️ Algunas sesiones ya estaban ocupadas o bloqueadas y se han saltado: ${datos.fechasSaltadas.join(', ')}</p>
         ` : ''}
 
         ${datos.notas ? `<p><strong>Notas del administrador:</strong> ${escHtml_(datos.notas)}</p>` : ''}
@@ -1554,11 +1558,11 @@ function enviarEmailSolicitudRechazada_(datos) {
           </tr>
           <tr>
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Días solicitados</strong></td>
-            <td style="padding: 10px; border: 1px solid #e5e7eb;">${datos.dias}</td>
+            <td style="padding: 10px; border: 1px solid #e5e7eb;">${diasLegibles_(datos.dias)}</td>
           </tr>
           <tr style="background: #f3f4f6;">
             <td style="padding: 10px; border: 1px solid #e5e7eb;"><strong>Tramo</strong></td>
-            <td style="padding: 10px; border: 1px solid #e5e7eb;">${datos.tramo}</td>
+            <td style="padding: 10px; border: 1px solid #e5e7eb;">${escHtml_(tramosLegibles_(datos.dias, datos.tramo))}</td>
           </tr>
         </table>
 
@@ -1591,8 +1595,8 @@ function enviarEmailSolicitudRechazada_(datos) {
 /**
  * Verifica si un usuario es administrador
  */
-function checkIfAdmin(email) {
+function checkIfAdmin_(email) {
   // Misma regla que el resto de la app (respeta 'Activo'; antes un admin desactivado seguía pasando)
   if (!email) return false;
-  return checkUserAuthorization(email).isAdmin === true;
+  return checkUserAuthorization_(email).isAdmin === true;
 }

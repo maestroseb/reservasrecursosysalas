@@ -21,23 +21,15 @@
 const AdminState = {
   recursos: [],
   tramos: [],
-  disponibilidad: [],
   cursos: [],
   usuarios: [],
   reservas: [],
   solicitudesRecurrentes: [],
-  modoVisualizacionCursos: 'botones',
-  currentRecurso: null,
-  isEditMode: false,
-  tipoFiltroActivo: '', // '' = Todas, 'Sala', 'Dispositivo', 'Agrupado'
   cambiosPendientes: false, // Indica si hay cambios sin guardar
-  ordenOriginal: {}, // Guarda el orden original para detectar cambios
   // Filtros de reservas
   filtroReservasPeriodo: 'semana', // 'semana', '2semanas', 'mes', 'todas'
   filtroReservasTipo: 'todas' // 'todas', 'normal', 'recurrente'
 };
-
-let adminHaCambiadoDatos = false; // Flag para saber si hay que recargar al volver
 
 /* ==========================================
    2️⃣ UTILIDADES COMPARTIDAS
@@ -45,12 +37,91 @@ let adminHaCambiadoDatos = false; // Flag para saber si hay que recargar al volv
 
 // Función segura para evitar inyecciones de código y errores visuales
 window.escaparHTML = (str) => {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     const div = document.createElement('div');
-    div.textContent = str;
+    div.textContent = String(str);
     // textContent no escapa comillas: necesario para valores dentro de atributos value="..."
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 };
+
+// Fecha local AAAA-MM-DD (toISOString usa UTC y de noche devuelve otro día)
+const fechaLocalISO = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+// Espera a que se deje de escribir antes de repintar una tabla
+const conRetardo = (fn, ms = 150) => {
+  let t;
+  return () => { clearTimeout(t); t = setTimeout(fn, ms); };
+};
+
+// Primer valor repetido de una lista (sin distinguir mayúsculas), o undefined
+const primerRepetido = (lista) => {
+  const vistos = new Set();
+  return lista.find(v => {
+    const k = String(v).trim().toLowerCase();
+    if (vistos.has(k)) return true;
+    vistos.add(k);
+    return false;
+  });
+};
+
+/* Añade a la memoria (admin y app) las reservas que acaba de crear el servidor, sin volver a pedirlo todo */
+function incorporarReservas(reservas) {
+  if (!reservas || !reservas.length) return;
+  AdminState.reservas = (AdminState.reservas || []).concat(reservas);
+  renderTablaReservas();
+
+  versionReservas++;
+  const miEmail = String(globalState.userEmail || '').toLowerCase();
+  reservas.forEach(r => {
+    const nueva = {
+      id_reserva: r.ID_Reserva,
+      id_recurso: r.ID_Recurso,
+      email_usuario: r.Email_Usuario,
+      fecha: r.Fecha,
+      id_tramo: r.ID_Tramo,
+      cantidad: r.Cantidad,
+      estado: r.Estado,
+      notas: r.Notas,
+      id_solicitud_recurrente: r.ID_Solicitud_Recurrente
+    };
+    globalState.reservas.push(nueva);
+    if (String(r.Email_Usuario).toLowerCase() === miEmail) globalState.misReservasActivas.push(nueva);
+  });
+  globalState.misReservasActivas.sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
+}
+
+/* Cambia el estado de una solicitud en memoria y repinta el aviso y el panel de pendientes */
+function marcarSolicitud(idSolicitud, estado) {
+  [AdminState.solicitudesRecurrentes, datosHistorialRecurrencias].forEach(lista => {
+    const sol = (lista || []).find(x => x.id_solicitud === idSolicitud);
+    if (sol) sol.estado = estado;
+  });
+  actualizarBadgeRecurrentes();
+  actualizarPanelPendientesGlobal();
+  const historial = document.getElementById('modalHistorialRecurrencias');
+  if (historial && !historial.classList.contains('hidden')) renderizarHistorialRecurrencias();
+}
+
+// Refleja en las dos vistas lo que el servidor ya ha borrado de una recurrencia: de hoy en adelante.
+// tramos (opcional): ["L:T001", ...]; sin él, la recurrencia entera
+function quitarReservasFuturas(idSolicitud, tramos) {
+  const hoy = fechaLocalISO();
+  const afecta = (idSol, fecha, idTramo) => String(idSol) === String(idSolicitud) && fecha >= hoy &&
+    (!tramos || tramos.includes('DLMXJVS'[new Date(fecha + 'T12:00:00').getDay()] + ':' + idTramo));
+  (AdminState.reservas || []).forEach(r => {
+    if (afecta(r.ID_Solicitud_Recurrente, r.Fecha, r.ID_Tramo)) r.Estado = 'Cancelada';
+  });
+  renderTablaReservas();
+  versionReservas++;
+  const seConserva = r => !afecta(r.id_solicitud_recurrente, r.fecha, r.id_tramo);
+  globalState.reservas = globalState.reservas.filter(seConserva);
+  globalState.misReservasActivas = globalState.misReservasActivas.filter(seConserva);
+}
+
+function recargarMatriz() {
+  if (DispState.recursoId) cargarMatrizDisponibilidad(DispState.recursoId);
+}
 
 /* GUARDADO EN SEGUNDO PLANO ("optimista")
    - La barra de Guardar se oculta al instante y se puede seguir trabajando.
@@ -131,8 +202,15 @@ function cerrarConfirmacion() {
    ========================================================================== */
 
 // --- 1. GESTOR DE BARRA DE GUARDADO (FIX MÓVIL + COLCHÓN DE AIRE ☁️) ---
+// "seccion": pestaña a la que pertenece el cambio. Un guardado que termina cuando ya se está en otra
+// pestaña no debe tocar la barra de esta (al volver a la suya se comprueba de nuevo).
+const seccionVisible = s => {
+  const el = s && document.getElementById('admin-section-' + s);
+  return !el || !el.classList.contains('hidden');
+};
 const SaveBarManager = {
-  show: function(subtitle, onSave, onDiscard) {
+  show: function(subtitle, onSave, onDiscard, seccion) {
+    if (!seccionVisible(seccion)) return;
     const bar = document.getElementById('globalSaveBar');
     if(!bar) return;
 
@@ -164,7 +242,8 @@ const SaveBarManager = {
     }
   },
 
-  hide: function() {
+  hide: function(seccion) {
+    if (!seccionVisible(seccion)) return;
     const bar = document.getElementById('globalSaveBar');
     if(bar) {
       if (bar.classList.contains('translate-y-0')) {
@@ -196,13 +275,6 @@ window.SaveBarManager = SaveBarManager;
 
 function setupAdminListeners() {
 
-  // 1. RECUPERAMOS TUS FIXES VISUALES ANTIGUOS
-  if (typeof fixMenusFlotantes === 'function') fixMenusFlotantes();
-  
-  // 2. INICIALIZAR COMPONENTES EXTERNOS (Iconify, etc.)
-  if (typeof setupIconifySelector === 'function') setupIconifySelector(); // Si usas la versión antigua
-  // Si usas mi versión nueva de iconos, no hace falta llamar a nada aquí, va solo.
-
   // 3. GESTIÓN DE TABS (PESTAÑAS)
   const tabs = document.querySelectorAll('.admin-subtab');
   
@@ -233,11 +305,13 @@ function setupAdminListeners() {
       }
 
       // --- B. RENDERIZADO DE DATOS (Carga lo que toca) ---
+      // Lo que quede sin guardar en otra pestaña sigue en memoria: la barra reaparece al volver a ella
+      SaveBarManager.hide();
       
       try {
-        if (sectionName === 'recursos') renderTablaRecursos();
+        if (sectionName === 'recursos') { renderTablaRecursos(); checkRecursosChanges(); }
         
-        if (sectionName === 'tramos') renderTablaTramos();
+        if (sectionName === 'tramos') { renderTablaTramos(); checkTramosChanges(); }
         
         if (sectionName === 'disponibilidad') {
             // Cargar solicitudes recurrentes para badge y panel pendientes global
@@ -245,30 +319,22 @@ function setupAdminListeners() {
               cargarSolicitudesRecurrentesGlobal();
             }
 
-            if(typeof DispState !== 'undefined' && DispState.recursoId) {
-                cargarMatrizDisponibilidad(DispState.recursoId);
-            } else {
-                // Si es la primera vez, renderizamos el selector vacío o inicial
-                if(typeof renderSelectRecursos === 'function') renderSelectRecursos();
-            }
+            renderSelectRecursos();
+            recargarMatriz();
         }
         
         if (sectionName === 'cursos') {
-             if (typeof inicializarCursos === 'function') inicializarCursos();
-             else renderTablaCursos();
+             renderTablaCursos();
+             checkCursosChanges();
         }
         
-        if (sectionName === 'usuarios') renderTablaUsuarios();
+        if (sectionName === 'usuarios') { renderTablaUsuarios(); checkUsuariosChanges(); }
         
         if (sectionName === 'reservas') {
              if(typeof renderTablaReservas === 'function') renderTablaReservas();
         }
         
-        if (sectionName === 'config') renderConfiguracion();
-
-        if (sectionName === 'recurrentes') {
-          if (typeof cargarSolicitudesRecurrentes === 'function') cargarSolicitudesRecurrentes();
-        }
+        if (sectionName === 'config') checkConfigChanges(); // los campos ya están rellenos
 
       } catch (err) {
         console.error(`❌ Error pintando ${sectionName}:`, err);
@@ -277,6 +343,14 @@ function setupAdminListeners() {
   });
 
   // 4. BUSCADORES
+  const alEscribir = (id, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', conRetardo(fn));
+  };
+  alEscribir('buscadorReservas', renderTablaReservas);
+  alEscribir('buscadorUsuarios', renderTablaUsuarios);
+  alEscribir('busquedaHistorial', renderizarHistorialRecurrencias);
+
   const searchCursos = document.getElementById('buscadorCursos');
   if (searchCursos) {
     searchCursos.addEventListener('input', (e) => {
@@ -293,19 +367,6 @@ function setupAdminListeners() {
    6.1. GESTIÓN DE RESERVAS (OPTIMIZADO V3 - FINAL 🎯)
    ========================================== */
 
-// --- 1. HELPERS SEGUROS (Locales para evitar conflictos) ---
-
-// Limpiador de HTML para evitar inyecciones (XSS)
-const safeHtmlRes = (str) => {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-};
-
 // Extractor de número de tramo (Usa el global si existe, sino usa este local)
 const getTramoNum = (idTramo) => {
   if (typeof window.extraerNumeroTramo === 'function') {
@@ -316,21 +377,13 @@ const getTramoNum = (idTramo) => {
   return match ? parseInt(match[0], 10) : 999;
 };
 
-// --- 2. INICIALIZACIÓN ---
-function inicializarReservas() {
-  // Validación robusta
-  if (!AdminState || !AdminState.reservas) return;
-  
-  console.log('📚 Inicializando Reservas...');
-  
-  // Renderizar la tabla por primera vez
-  renderTablaReservas();
-}
-
 // --- 3. RENDERIZADO PRINCIPAL ---
 function renderTablaReservas() {
   const tbody = document.getElementById('tablaReservasBody');
   if (!tbody) return;
+  // Con la pestaña oculta no se pinta: se hará al abrirla
+  const seccion = document.getElementById('admin-section-reservas');
+  if (seccion && seccion.classList.contains('hidden')) return;
 
   // Si no hay datos, mostrar mensaje vacío
   if (!AdminState.reservas || AdminState.reservas.length === 0) {
@@ -367,10 +420,10 @@ function renderTablaReservas() {
   });
 
   // --- B. PROCESADO Y FILTRADO ---
-  const hoyStr = new Date().toISOString().split('T')[0];
+  const hoyStr = fechaLocalISO();
   const { fechaInicio, fechaFin } = getFechasFiltroPeriodo();
-  const fechaInicioStr = fechaInicio ? fechaInicio.toISOString().split('T')[0] : null;
-  const fechaFinStr = fechaFin ? fechaFin.toISOString().split('T')[0] : null;
+  const fechaInicioStr = fechaInicio ? fechaLocalISO(fechaInicio) : null;
+  const fechaFinStr = fechaFin ? fechaLocalISO(fechaFin) : null;
 
   const lista = AdminState.reservas
     .map(reserva => {
@@ -415,10 +468,6 @@ function renderTablaReservas() {
 
       return true;
     });
-
-  // Debug: mostrar cuántas reservas recurrentes hay
-  const totalRecurrentes = AdminState.reservas.filter(r => !!(r.ID_Solicitud_Recurrente || r.id_solicitud_recurrente)).length;
-  console.log(`📊 Total reservas: ${AdminState.reservas.length}, Recurrentes: ${totalRecurrentes}, Filtro: ${AdminState.filtroReservasTipo}, Resultado: ${lista.length}`);
 
   // --- C. ORDENACIÓN MULTINIVEL ---
   lista.sort((a, b) => {
@@ -503,12 +552,12 @@ function renderTablaReservas() {
     }
 
     // Datos sanitizados para HTML
-    const idReservaSafe = safeHtmlRes(reserva.ID_Reserva);
-    const nombreRecursoSafe = safeHtmlRes(reserva.nombreRecurso);
-    const nombreUsuarioSafe = safeHtmlRes(reserva.nombreUsuario);
-    const emailSafe = safeHtmlRes(reserva.Email_Usuario);
-    const cursoSafe = safeHtmlRes(reserva.Curso);
-    const tramoSafe = safeHtmlRes(reserva.ID_Tramo);
+    const idReservaSafe = escaparHTML(reserva.ID_Reserva);
+    const nombreRecursoSafe = escaparHTML(reserva.nombreRecurso);
+    const nombreUsuarioSafe = escaparHTML(reserva.nombreUsuario);
+    const emailSafe = escaparHTML(reserva.Email_Usuario);
+    const cursoSafe = escaparHTML(reserva.Curso);
+    const tramoSafe = escaparHTML(reserva.ID_Tramo);
     const esRecurrente = !!(reserva.ID_Solicitud_Recurrente || reserva.id_solicitud_recurrente);
 
     // Template HTML
@@ -528,11 +577,11 @@ function renderTablaReservas() {
       <td class="px-6 py-4">
          <div class="flex items-center gap-3">
             <div class="h-9 w-9 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 shadow-sm border border-blue-100">
-               <iconify-icon icon="${safeHtmlRes(reserva.iconoRecurso)}" width="18"></iconify-icon>
+               <iconify-icon icon="${escaparHTML(reserva.iconoRecurso)}" width="18"></iconify-icon>
             </div>
             <div class="flex flex-col min-w-0">
                <span class="text-sm font-semibold text-gray-700 truncate max-w-[150px]" title="${nombreRecursoSafe}">${nombreRecursoSafe}</span>
-               <span class="text-[10px] text-gray-400 uppercase tracking-wider">${safeHtmlRes(reserva.ID_Recurso)}</span>
+               <span class="text-[10px] text-gray-400 uppercase tracking-wider">${escaparHTML(reserva.ID_Recurso)}</span>
             </div>
          </div>
       </td>
@@ -554,7 +603,7 @@ function renderTablaReservas() {
       <td class="px-6 py-4 whitespace-nowrap text-center">
         <span class="px-2.5 py-1 rounded-full text-xs font-semibold border inline-flex items-center gap-1.5 ${badgeClass}">
           <iconify-icon icon="${iconState}"></iconify-icon>
-          ${safeHtmlRes(estado)}
+          ${escaparHTML(estado)}
         </span>
       </td>
 
@@ -596,17 +645,14 @@ function cancelarReserva(idReserva) {
             const index = AdminState.reservas.findIndex(r => String(r.ID_Reserva) === String(idReserva));
             
             if (index !== -1) {
-                // Actualizamos el dato localmente
                 AdminState.reservas[index].Estado = 'Cancelada';
-                
-                // Repintamos la tabla (que ahora mantendrá el scroll)
                 renderTablaReservas();
-                
-                showToast('success', 'Reserva cancelada correctamente');
-            } else {
-                // Si no se encuentra (raro), recargamos todo
-                if (typeof loadAdminData === 'function') loadAdminData();
             }
+            // La vista de usuario también debe liberar el hueco
+            versionReservas++;
+            globalState.reservas = globalState.reservas.filter(r => String(r.id_reserva) !== String(idReserva));
+            globalState.misReservasActivas = globalState.misReservasActivas.filter(r => String(r.id_reserva) !== String(idReserva));
+            showToast('success', 'Reserva cancelada correctamente');
 
           } else {
             showToast('error', res.error || 'Error al cancelar');
@@ -705,7 +751,6 @@ function getFechasFiltroPeriodo() {
 }
 
 // EXPORTS GLOBALES
-window.inicializarReservas = inicializarReservas;
 window.renderTablaReservas = renderTablaReservas;
 window.cancelarReserva = cancelarReserva;
 window.filtrarReservasPorPeriodo = filtrarReservasPorPeriodo;
@@ -732,7 +777,6 @@ const ESTADO_OPTIONS = {
 
 // Generador de ID y Limpiador HTML
 const generateId = () => 'REC-' + Math.random().toString(36).slice(2, 7).toUpperCase();
-const safeHtmlRec = (str) => String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // --- 2. INICIALIZACIÓN ---
 function inicializarRecursos() {
@@ -812,29 +856,30 @@ function renderTablaRecursos() {
          <div class="flex items-center justify-center min-h-[40px]">
             <button onclick="abrirSelectorIconos(${index})"
                     class="h-10 w-10 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-600 flex items-center justify-center transition-all border border-transparent hover:border-indigo-200 shadow-sm group-hover:scale-105">
-               <iconify-icon icon="${recurso.icono || 'mdi:cube-outline'}" class="text-2xl"></iconify-icon>
+               <iconify-icon icon="${escaparHTML(recurso.icono) || 'mdi:cube-outline'}" class="text-2xl"></iconify-icon>
             </button>
          </div>
       </td>
 
       <td class="px-2 py-4 align-center w-24 min-w-[120px]">
          <div class="flex items-center min-h-[40px]">
-            <input type="text" value="${safeHtmlRec(recurso.id_recurso)}" 
+            <input type="text" value="${escaparHTML(recurso.id_recurso)}" 
                    class="font-mono text-xs text-blue-600 font-medium bg-gray-50 border border-gray-200 rounded-md px-2 py-1.5 w-full outline-none focus:border-blue-500 focus:bg-white transition-colors text-center"
                    placeholder="ID"
+                   ${(AdminState.recursosOriginales || []).some(o => o.id_recurso === recurso.id_recurso) ? 'readonly title="El ID no se puede cambiar: lo usan las reservas ya hechas"' : ''}
                    oninput="editarRecursoInput(this, ${index}, 'id_recurso')">
          </div>
       </td>
 
       <td class="px-4 py-2 align-center min-w-[260px]">
          <div class="flex flex-col gap-1"> 
-            <input type="text" value="${safeHtmlRec(recurso.nombre)}" placeholder="Nombre del recurso *"
+            <input type="text" value="${escaparHTML(recurso.nombre)}" placeholder="Nombre del recurso *"
                    class="font-bold text-gray-800 text-sm w-full bg-transparent border-b border-transparent hover:border-gray-300 focus:border-blue-500 outline-none transition-colors ${nombreClass}"
                    oninput="editarRecursoInput(this, ${index}, 'nombre')">
             
             <div class="relative flex items-center">
                <iconify-icon icon="mdi:map-marker-outline" class="absolute left-0 text-gray-400 text-xs pointer-events-none"></iconify-icon>
-               <input type="text" value="${safeHtmlRec(recurso.ubicacion)}" placeholder="Ubicación"
+               <input type="text" value="${escaparHTML(recurso.ubicacion)}" placeholder="Ubicación"
                       class="text-xs text-gray-500 w-full bg-transparent border-b border-transparent hover:border-gray-300 focus:border-blue-500 outline-none pl-4 pb-0.5"
                       oninput="editarRecursoInput(this, ${index}, 'ubicacion')">
             </div>
@@ -1063,9 +1108,9 @@ function checkRecursosChanges() {
   AdminState.cambiosPendientes = (actualStr !== originalStr);
   
   if (AdminState.cambiosPendientes) {
-    SaveBarManager.show("Recursos modificados", guardarCambiosRecursos, descartarCambiosRecursos);
+    SaveBarManager.show("Recursos modificados", guardarCambiosRecursos, descartarCambiosRecursos, 'recursos');
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('recursos');
   }
 }
 
@@ -1075,22 +1120,30 @@ function guardarCambiosRecursos() {
       showToast('warning', `Falta el nombre en ${invalidos.length} recurso(s).`);
       return;
   }
+  const repetido = primerRepetido(AdminState.recursos.map(r => r.id_recurso));
+  if (repetido !== undefined) {
+      showToast('warning', `Hay dos recursos con el ID "${repetido}".`);
+      return;
+  }
 
   const enviado = JSON.parse(JSON.stringify(AdminState.recursos));
   const previos = AdminState.recursosOriginales;
-  guardarEnSegundoPlano({
+  const lanzado = guardarEnSegundoPlano({
     clave: 'recursos', etiqueta: 'recursos',
     llamar: (ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko).saveBatchRecursos(enviado),
     alExito: () => {
       // ✅ SINCRONIZAR con globalState (para la vista de usuario)
       if (typeof globalState !== 'undefined') globalState.recursos = JSON.parse(JSON.stringify(enviado));
-      adminHaCambiadoDatos = true;
+      // Los recién creados ya están guardados: su ID deja de poder cambiarse (sin repintar, por si se está escribiendo)
+      const guardados = new Set(enviado.map(r => String(r.id_recurso)));
+      document.querySelectorAll('#tablaRecursosBody input[placeholder="ID"]').forEach(el => {
+        if (guardados.has(el.value)) el.readOnly = true;
+      });
       if (typeof window.recargarDatosApp === 'function') window.recargarDatosApp();
     },
     alFallo: () => { AdminState.recursosOriginales = previos; checkRecursosChanges(); }
   });
-  AdminState.recursosOriginales = JSON.parse(JSON.stringify(enviado));
-  AdminState.cambiosPendientes = false;
+  if (lanzado) AdminState.recursosOriginales = JSON.parse(JSON.stringify(enviado));
 }
 
 function descartarCambiosRecursos() {
@@ -1126,7 +1179,6 @@ let DispState = {
   datosOriginales: [],
   datosActuales: [],
   cambiosPendientes: false,
-  tramosCache: null,
   // Nuevos campos para matriz unificada
   recurrencias: [],      // Recurrencias aprobadas activas
   pendientes: [],        // Solicitudes pendientes del recurso
@@ -1165,11 +1217,11 @@ function renderSelectRecursos() {
     
     item.innerHTML = `
       <div class="p-2 rounded-lg ${color} flex items-center justify-center group-hover:scale-110 transition-transform">
-         <iconify-icon icon="${icon}" class="text-lg"></iconify-icon>
+         <iconify-icon icon="${escaparHTML(icon)}" class="text-lg"></iconify-icon>
       </div>
       <div class="flex flex-col">
-         <span class="text-sm font-bold text-gray-700">${r.nombre}</span>
-         <span class="text-[10px] text-gray-400 font-mono">${r.id_recurso}</span>
+         <span class="text-sm font-bold text-gray-700">${escaparHTML(r.nombre)}</span>
+         <span class="text-[10px] text-gray-400 font-mono">${escaparHTML(r.id_recurso)}</span>
       </div>
     `;
     fragment.appendChild(item);
@@ -1196,12 +1248,25 @@ function toggleRecursoDropdown(e) {
 }
 
 function seleccionarRecursoDisp(id, nombre, icon, colorClass) {
+  if (guardadosEnCurso.disp && String(id) !== String(DispState.recursoId)) {
+    document.getElementById('dropdownRecursoDisp').classList.add('hidden');
+    showToast('info', 'Espera a que terminen de guardarse los horarios para cambiar de recurso.');
+    return;
+  }
+  if (DispState.cambiosPendientes && String(id) !== String(DispState.recursoId)) {
+    document.getElementById('dropdownRecursoDisp').classList.add('hidden');
+    mostrarConfirmacion('Horarios sin guardar', 'Si cambias de recurso se perderán los cambios de este horario.', () => {
+      DispState.cambiosPendientes = false;
+      seleccionarRecursoDisp(id, nombre, icon, colorClass);
+    });
+    return;
+  }
   const btn = document.getElementById('btnSelectorRecursoDisp');
   btn.innerHTML = `
       <div class="p-1.5 rounded-lg ${colorClass} flex items-center justify-center">
-          <iconify-icon icon="${icon}" class="text-lg"></iconify-icon>
+          <iconify-icon icon="${escaparHTML(icon)}" class="text-lg"></iconify-icon>
       </div>
-      <span class="flex-1 text-sm font-bold text-gray-800 truncate text-left">${nombre}</span>
+      <span class="flex-1 text-sm font-bold text-gray-800 truncate text-left">${escaparHTML(nombre)}</span>
       <iconify-icon icon="mdi:chevron-down" class="text-gray-400"></iconify-icon>
   `;
   
@@ -1214,7 +1279,24 @@ function seleccionarRecursoDisp(id, nombre, icon, colorClass) {
 async function cargarMatrizDisponibilidad(idRecurso) {
   if (!idRecurso) return;
 
+  // Al refrescar el mismo recurso se respetan los cambios aún sin guardar
+  const conservarEdicion = DispState.recursoId === idRecurso && DispState.cambiosPendientes;
+  const cambiaRecurso = DispState.recursoId !== idRecurso;
   DispState.recursoId = idRecurso;
+  const peticion = DispState.peticion = (DispState.peticion || 0) + 1;
+  DispState.cargando = true;
+  const falloMatriz = msg => {
+    showToast('error', msg);
+    if (cambiaRecurso) {
+      // No dejar en pantalla (ni editable) el horario del recurso anterior
+      DispState.recursoId = null;
+      DispState.datosOriginales = [];
+      DispState.datosActuales = [];
+      const cuerpo = document.getElementById('cuerpoMatriz');
+      if (cuerpo) cuerpo.innerHTML = '';
+    }
+    checkDispChanges();
+  };
 
   // Mostrar spinner de carga sobre la matriz
   const spinner = document.getElementById('spinnerMatrizUnificada');
@@ -1232,11 +1314,13 @@ async function cargarMatrizDisponibilidad(idRecurso) {
         .withFailureHandler(reject)
         .getDatosMatrizUnificada(idRecurso);
     });
+    if (peticion !== DispState.peticion) return; // ya se pidió otro recurso
+    DispState.cargando = false;
 
     if (spinner) spinner.classList.add('hidden');
 
     if (!result || !result.success) {
-      showToast('error', result?.error || 'Error al cargar datos');
+      falloMatriz(result?.error || 'Error al cargar datos');
       return;
     }
 
@@ -1249,7 +1333,7 @@ async function cargarMatrizDisponibilidad(idRecurso) {
     }));
 
     DispState.datosOriginales = JSON.parse(JSON.stringify(datosNormalizados));
-    DispState.datosActuales = JSON.parse(JSON.stringify(datosNormalizados));
+    if (!conservarEdicion) DispState.datosActuales = JSON.parse(JSON.stringify(datosNormalizados));
 
     // Procesar recurrencias aprobadas
     DispState.recurrencias = result.recurrencias || [];
@@ -1257,15 +1341,15 @@ async function cargarMatrizDisponibilidad(idRecurso) {
 
     // Procesar pendientes del recurso
     DispState.pendientes = result.solicitudesPendientes || [];
-    actualizarPanelPendientesRecurso();
-
     renderMatrizHTML();
     checkDispChanges();
 
   } catch (error) {
+    if (peticion !== DispState.peticion) return;
+    DispState.cargando = false;
     if (spinner) spinner.classList.add('hidden');
     console.error('Error cargando matriz unificada:', error);
-    showToast('error', 'Error al cargar: ' + (error.message || String(error)));
+    falloMatriz('Error al cargar: ' + (error.message || String(error)));
   }
 }
 
@@ -1305,99 +1389,6 @@ function construirMapaRecurrencias(recurrencias) {
   });
 
   return mapa;
-}
-
-/**
- * Actualiza el panel de solicitudes pendientes del recurso
- */
-function actualizarPanelPendientesRecurso() {
-  const panel = document.getElementById('panelPendientesRecurso');
-  const badge = document.getElementById('badgePendientesRecurso');
-  const lista = document.getElementById('listaPendientesRecurso');
-
-  if (!panel || !badge || !lista) return;
-
-  const pendientes = DispState.pendientes || [];
-
-  if (pendientes.length === 0) {
-    panel.classList.add('hidden');
-    return;
-  }
-
-  panel.classList.remove('hidden');
-  badge.textContent = pendientes.length;
-
-  // Helper para obtener nombre de tramo
-  const getNombreTramo = (idTramo) => {
-    const tramo = AdminState.tramos?.find(t => t.id_tramo === idTramo);
-    return tramo?.Nombre_Tramo || tramo?.nombre_tramo || idTramo;
-  };
-
-  // Obtener nombre del recurso actual
-  const recursoActual = AdminState.recursos?.find(r => r.id_recurso === DispState.recursoId);
-  const nombreRecursoActual = recursoActual?.nombre || '';
-
-  // Botón "Aprobar todas" dentro del contenido expandido si hay más de 1
-  let htmlContent = pendientes.length > 1 ? `
-    <div class="px-3 py-2 bg-amber-100/50 border-b border-amber-200 flex justify-end">
-      <button onclick="aprobarTodasPendientesRecurso()"
-        class="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors">
-        <iconify-icon icon="mdi:check-all" class="text-sm"></iconify-icon>
-        Aprobar todas
-      </button>
-    </div>
-  ` : '';
-
-  htmlContent += pendientes.map((sol, idx) => {
-    // Enriquecer con nombre de recurso si no lo tiene
-    if (!sol.nombre_recurso && nombreRecursoActual) {
-      sol.nombre_recurso = nombreRecursoActual;
-    }
-
-    const diasStr = sol.dias_semana || '';
-    let diasDisplay = '';
-    let tramosDisplay = '';
-
-    if (diasStr.includes(':')) {
-      const diasSet = new Set();
-      const tramosSet = new Set();
-      diasStr.split(',').forEach(item => {
-        const [d, t] = item.trim().split(':');
-        if (d) diasSet.add(d.toUpperCase());
-        if (t) tramosSet.add(t);
-      });
-      diasDisplay = Array.from(diasSet).join('·');
-      tramosDisplay = Array.from(tramosSet).map(getNombreTramo).join(', ');
-    } else {
-      diasDisplay = diasStr.split(',').map(d => d.trim().toUpperCase()).join('·');
-      tramosDisplay = sol.nombre_tramo || getNombreTramo(sol.id_tramo);
-    }
-
-    return `
-      <div id="pendiente-row-${sol.id_solicitud}" class="px-3 py-2.5 flex items-center justify-between gap-2 border-b border-amber-100 last:border-b-0 hover:bg-amber-100/30 transition-colors">
-        <div class="flex-1 min-w-0">
-          <div class="text-sm font-medium text-gray-800 truncate">${escaparHTML(sol.nombre_usuario)}</div>
-          <div class="text-xs text-gray-500">${escaparHTML(diasDisplay)} | ${escaparHTML(tramosDisplay)}</div>
-        </div>
-        <div class="flex gap-1 shrink-0">
-          <button id="btn-aprobar-${sol.id_solicitud}" onclick="aprobarSolicitudRapidaConSpinner('${sol.id_solicitud}', this)"
-            class="p-1.5 bg-green-100 hover:bg-green-200 text-green-700 rounded-lg transition-colors" title="Aprobar">
-            <iconify-icon icon="mdi:check" class="text-base"></iconify-icon>
-          </button>
-          <button onclick="rechazarSolicitudRapida('${sol.id_solicitud}')"
-            class="p-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg transition-colors" title="Rechazar">
-            <iconify-icon icon="mdi:close" class="text-base"></iconify-icon>
-          </button>
-          <button onclick="verDetalleSolicitudDirecto('${sol.id_solicitud}')"
-            class="p-1.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-lg transition-colors" title="Ver detalles">
-            <iconify-icon icon="mdi:eye-outline" class="text-base"></iconify-icon>
-          </button>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  lista.innerHTML = htmlContent;
 }
 
 /**
@@ -1443,18 +1434,9 @@ async function aprobarSolicitudRapidaConSpinner(idSolicitud, btnElement) {
 
     if (result && result.success) {
       showToast('success', 'Solicitud aprobada');
-      // Eliminar la fila visualmente
-      const row = document.getElementById(`pendiente-row-${idSolicitud}`);
-      if (row) row.remove();
-      // Actualizar badge
-      const badge = document.getElementById('badgePendientesRecurso');
-      const count = parseInt(badge?.textContent || '1') - 1;
-      if (badge) badge.textContent = count;
-      if (count === 0) {
-        document.getElementById('panelPendientesRecurso')?.classList.add('hidden');
-      }
-      // Recargar matriz
-      if (DispState.recursoId) cargarMatrizDisponibilidad(DispState.recursoId);
+      marcarSolicitud(idSolicitud, 'Aprobada');
+      incorporarReservas(result.reservas);
+      recargarMatriz();
     } else {
       btnElement.innerHTML = originalContent;
       btnElement.disabled = false;
@@ -1486,70 +1468,6 @@ function rechazarSolicitudRapidaConSpinner(idSolicitud, btnElement) {
   }, 200);
 }
 
-/**
- * Aprobar todas las pendientes del recurso actual
- */
-async function aprobarTodasPendientesRecurso() {
-  const pendientes = DispState.pendientes || [];
-  if (pendientes.length === 0) return;
-
-  if (!confirm(`¿Aprobar las ${pendientes.length} solicitudes pendientes?`)) return;
-
-  let aprobadas = 0;
-  let errores = 0;
-  let todasLasReservasNuevas = [];
-
-  for (const sol of pendientes) {
-    try {
-      const result = await new Promise((resolve, reject) => {
-        google.script.run
-          .withSuccessHandler(resolve)
-          .withFailureHandler(reject)
-          .aprobarSolicitudRecurrente(sol.id_solicitud, '');
-      });
-      if (result && result.success) {
-        aprobadas++;
-        if (result.reservas) todasLasReservasNuevas = todasLasReservasNuevas.concat(result.reservas);
-      } else {
-        errores++;
-      }
-    } catch (e) {
-      errores++;
-    }
-  }
-
-  if (aprobadas > 0) {
-    showToast('success', `${aprobadas} solicitud(es) aprobada(s)`);
-  }
-  if (errores > 0) {
-    showToast('error', `${errores} error(es) al aprobar`);
-  }
-
-  // Recargar la matriz
-  if (DispState.recursoId) {
-    cargarMatrizDisponibilidad(DispState.recursoId);
-  }
-  // Inyectar reservas nuevas en AdminState y globalState
-  if (todasLasReservasNuevas.length > 0) {
-    AdminState.reservas = AdminState.reservas.concat(todasLasReservasNuevas);
-    if (typeof renderTablaReservas === 'function') renderTablaReservas();
-    if (typeof globalState !== 'undefined') {
-      const nuevasParaGlobal = todasLasReservasNuevas.map(r => ({
-        id_reserva: r.ID_Reserva,
-        id_recurso: r.ID_Recurso,
-        email_usuario: r.Email_Usuario,
-        fecha: r.Fecha,
-        id_tramo: r.ID_Tramo,
-        cantidad: r.Cantidad,
-        estado: r.Estado,
-        notas: r.Notas,
-        id_solicitud_recurrente: r.ID_Solicitud_Recurrente
-      }));
-      globalState.reservas = globalState.reservas.concat(nuevasParaGlobal);
-    }
-  }
-}
-
 function togglePanelPendientes() {
   const contenido = document.getElementById('contenidoPendientesExpandido');
   const icon = document.getElementById('iconExpandPendientes');
@@ -1571,10 +1489,7 @@ function renderMatrizHTML() {
   
   tbody.innerHTML = '';
   
-  if (!DispState.tramosCache) {
-      DispState.tramosCache = [...AdminState.tramos].sort((a,b) => (a.hora_inicio||'').localeCompare(b.hora_inicio||''));
-  }
-  const tramos = DispState.tramosCache;
+  const tramos = [...AdminState.tramos].sort((a,b) => (a.hora_inicio||'').localeCompare(b.hora_inicio||''));
 
   const mapaDatos = new Map();
   DispState.datosActuales.forEach(d => {
@@ -1589,7 +1504,7 @@ function renderMatrizHTML() {
     
     tr.innerHTML = `
       <td class="px-4 py-3 border-r border-gray-200 bg-gray-50 sticky left-0 z-20 w-32 min-w-[120px] shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)]">
-        <div class="text-xs font-bold text-gray-700">${tramo.Nombre_Tramo || tramo.nombre}</div>
+        <div class="text-xs font-bold text-gray-700">${escaparHTML(tramo.Nombre_Tramo || tramo.nombre)}</div>
         <div class="text-[10px] text-gray-400 font-mono mt-0.5 flex items-center gap-1">
             <iconify-icon icon="mdi:clock-time-four-outline"></iconify-icon>
             ${tramo.hora_inicio} - ${tramo.hora_fin}
@@ -1956,7 +1871,7 @@ function confirmarEliminarTramoRecurrencia(idSolicitud, diaLetra, idTramo, btnEl
 
   mostrarConfirmacion(
     'Eliminar tramo',
-    `¿Eliminar el tramo ${diaNombre} — ${tramoNombre} de esta recurrencia? Se eliminarán las reservas futuras de ese tramo.`,
+    `¿Eliminar el tramo ${diaNombre} — ${escaparHTML(tramoNombre)} de esta recurrencia? Se eliminarán las reservas futuras de ese tramo.`,
     () => eliminarTramoRecurrencia(idSolicitud, diaLetra, idTramo)
   );
 }
@@ -1991,6 +1906,7 @@ async function eliminarTramoRecurrencia(idSolicitud, diaLetra, idTramo) {
     if (result && result.success) {
       showToast('success', result.message);
       cerrarModalDetalleRecurrencia();
+      quitarReservasFuturas(idSolicitud, [diaLetra + ':' + idTramo]);
       // Recargar la matriz de disponibilidad
       if (DispState.recursoId) {
         cargarMatrizDisponibilidad(DispState.recursoId);
@@ -2086,26 +2002,8 @@ async function revocarRecurrencia(idSolicitud) {
       cerrarModalDetalleRecurrencia();
       // Recargar matriz
       if (DispState.recursoId) cargarMatrizDisponibilidad(DispState.recursoId);
-      // Actualizar historial: marcar como cancelada y re-renderizar
-      const idx = datosHistorialRecurrencias.findIndex(s => s.id_solicitud === idSolicitud);
-      if (idx !== -1) {
-        datosHistorialRecurrencias[idx].estado = 'Cancelada';
-        renderizarHistorialRecurrencias();
-      }
-      // Actualizar estado global del usuario (para que no haga falta recargar)
-      if (typeof globalState !== 'undefined') {
-        globalState.reservas = globalState.reservas.filter(
-          r => r.id_solicitud_recurrente !== idSolicitud
-        );
-        globalState.misReservasActivas = globalState.misReservasActivas.filter(
-          r => r.id_solicitud_recurrente !== idSolicitud
-        );
-      }
-      // Actualizar reservas en AdminState y re-renderizar tabla
-      AdminState.reservas = AdminState.reservas.filter(
-        r => r.id_solicitud_recurrente !== idSolicitud
-      );
-      if (typeof renderTablaReservas === 'function') renderTablaReservas();
+      marcarSolicitud(idSolicitud, 'Cancelada');
+      quitarReservasFuturas(idSolicitud);
     } else {
       showToast('error', result?.error || 'Error al revocar');
       // Restaurar boton
@@ -2120,15 +2018,6 @@ async function revocarRecurrencia(idSolicitud) {
     if (icon) { icon.setAttribute('icon', 'mdi:cancel'); icon.classList.remove('animate-spin'); }
     if (texto) texto.textContent = 'Revocar';
   }
-}
-
-/**
- * Rechaza una solicitud rápidamente (abre modal para motivo)
- */
-function rechazarSolicitudRapida(idSolicitud) {
-  if (!idSolicitud) return;
-  // Abrir el modal de gestión para que el admin escriba el motivo
-  abrirModalGestionarSolicitud(idSolicitud);
 }
 
 function actualizarCeldaVisualmente(idTramo, dia, dato, esPrimeraFila) {
@@ -2154,8 +2043,6 @@ function actualizarCeldaVisualmente(idTramo, dia, dato, esPrimeraFila) {
 
 
 // 5. GESTIÓN DE CAMBIOS Y GUARDADO
-const getDispKey = (arr) => arr.map(d => `${d.id_tramo}|${d.dia_semana}|${d.permitido}|${d.razon_bloqueo}`).sort();
-
 function checkDispChanges() {
   const normalize = (list) => {
     return list
@@ -2174,16 +2061,18 @@ function checkDispChanges() {
   DispState.cambiosPendientes = hayCambios;
   
   if (hayCambios) {
-    SaveBarManager.show("Horarios modificados", guardarCambiosDisp, descartarCambiosDisp);
+    SaveBarManager.show("Horarios modificados", guardarCambiosDisp, descartarCambiosDisp, 'disponibilidad');
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('disponibilidad');
   }
 }
 
 // Variable para almacenar payload pendiente de confirmación
-let payloadDisponibilidadPendiente = null;
+let envioDisponibilidadPendiente = null;
 
-function guardarCambiosDisp(forzar = false) {
+// "reenvio": lo mismo que ya se intentó guardar, tras confirmar los conflictos
+function guardarCambiosDisp(reenvio = null) {
+  const forzar = !!(reenvio && reenvio.payload); // el botón de la barra puede pasar el evento
   if (!DispState.recursoId) {
       showToast('error', 'Error: No hay recurso seleccionado');
       return;
@@ -2193,16 +2082,26 @@ function guardarCambiosDisp(forzar = false) {
   guardadosEnCurso.disp = true;
   SaveBarManager.hide();
   showToast('loading', 'Guardando horarios...');
-  const recursoGuardado = DispState.recursoId;
-  const enviadoDisp = JSON.parse(JSON.stringify(DispState.datosActuales));
-
-  const payload = DispState.datosActuales.map(d => ({
-    id_recurso: DispState.recursoId,
-    id_tramo: d.id_tramo,
-    dia_semana: d.dia_semana,
-    permitido: d.permitido,
-    razon_bloqueo: d.razon_bloqueo
-  }));
+  let envio = reenvio;
+  if (!forzar) {
+    // Solo se envían las casillas que han cambiado
+    const huella = d => `${d.permitido}|${(d.razon_bloqueo || '').trim()}`;
+    const antes = new Map(DispState.datosOriginales.map(d => [`${d.id_tramo}|${d.dia_semana}`, huella(d)]));
+    envio = {
+      recursoId: DispState.recursoId,
+      enviado: JSON.parse(JSON.stringify(DispState.datosActuales)),
+      payload: DispState.datosActuales
+        .filter(d => huella(d) !== (antes.get(`${d.id_tramo}|${d.dia_semana}`) || 'Si|'))
+        .map(d => ({
+          id_recurso: DispState.recursoId,
+          id_tramo: d.id_tramo,
+          dia_semana: d.dia_semana,
+          permitido: d.permitido,
+          razon_bloqueo: d.razon_bloqueo
+        }))
+    };
+  }
+  const { recursoId: recursoGuardado, enviado: enviadoDisp, payload } = envio;
 
   google.script.run
     .withSuccessHandler(res => {
@@ -2212,7 +2111,7 @@ function guardarCambiosDisp(forzar = false) {
       if (res.requiereConfirmacion && !forzar) {
         // Hay conflictos con recurrencias: mostrar modal de confirmación
         if (typeof hideToast === 'function') hideToast();
-        payloadDisponibilidadPendiente = payload;
+        envioDisponibilidadPendiente = envio;
         mostrarModalConflictosDisponibilidad(res.afectados);
         if (mismoRecurso) checkDispChanges();
         return;
@@ -2220,14 +2119,18 @@ function guardarCambiosDisp(forzar = false) {
 
       if(res.success) {
         showToast('success', 'Disponibilidad guardada');
-        AdminState.disponibilidad = AdminState.disponibilidad.filter(d => String(d.id_recurso) !== String(recursoGuardado));
-        payload.forEach(p => AdminState.disponibilidad.push(p));
         // Solo si seguimos en el mismo recurso: lo enviado pasa a ser el estado guardado
         if (mismoRecurso) {
           DispState.datosOriginales = enviadoDisp;
           checkDispChanges();
+          // Se han recortado recurrencias, o hay una lectura en marcha anterior al guardado
+          if (forzar || DispState.cargando) recargarMatriz();
         }
-        payloadDisponibilidadPendiente = null;
+        if (forzar) {
+          (res.eliminadas || []).forEach(e => quitarReservasFuturas(e.id, e.tramos));
+          cargarSolicitudesRecurrentesGlobal();
+        }
+        window.recargarDatosApp();
       } else {
         showToast('error', res.error || 'Error al guardar');
         if (mismoRecurso) checkDispChanges();
@@ -2267,7 +2170,7 @@ function mostrarModalConflictosDisponibilidad(afectados) {
         <div class="flex-1 min-w-0">
           <p class="font-medium text-gray-800 text-sm truncate">${escaparHTML(u.nombre)}</p>
           <p class="text-xs text-gray-500 truncate">${escaparHTML(email)}</p>
-          <p class="text-xs text-red-600 mt-1">Tramos: ${u.tramos.join(', ')}</p>
+          <p class="text-xs text-red-600 mt-1">Tramos: ${escaparHTML(u.tramos.join(', '))}</p>
         </div>
       </div>
     `;
@@ -2331,14 +2234,16 @@ function mostrarModalConflictosDisponibilidad(afectados) {
 function cerrarModalConflictosDisponibilidad() {
   const modal = document.getElementById('modalConflictosDisponibilidad');
   if (modal) modal.remove();
-  payloadDisponibilidadPendiente = null;
+  envioDisponibilidadPendiente = null;
 }
 
 function confirmarGuardarConConflictos() {
   const modal = document.getElementById('modalConflictosDisponibilidad');
   if (modal) modal.remove();
   // Mismo guardado en segundo plano, forzando (cancela las recurrencias afectadas y avisa a los usuarios)
-  guardarCambiosDisp(true);
+  const envio = envioDisponibilidadPendiente;
+  envioDisponibilidadPendiente = null;
+  if (envio) guardarCambiosDisp(envio);
 }
 
 function descartarCambiosDisp() {
@@ -2654,7 +2559,7 @@ function renderTablaUsuarios() {
   
   tbody.appendChild(fragment);
   if(tbody.parentElement) tbody.parentElement.scrollTop = scrollPos;
-  actualizarBotonGuardarUsuarios();
+  checkUsuariosChanges();
 }
 
 // 2. Toggle "QUIRÚRGICO" (Sin repintar toda la tabla)
@@ -2918,10 +2823,11 @@ function actualizarBotonGuardarUsuarios() {
     SaveBarManager.show(
         diff > 0 ? `${diff} cambios en lista` : 'Permisos modificados', 
         guardarCambiosUsuarios, 
-        descartarCambiosUsuarios
+        descartarCambiosUsuarios,
+        'usuarios'
     );
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('usuarios');
   }
 }
 
@@ -2947,9 +2853,13 @@ function guardarCambiosUsuarios() {
   const enviado = JSON.parse(JSON.stringify(AdminState.usuarios));
   const previos = AdminState.usuariosOriginales;
 
+  // Los que conocía el panel: el servidor respeta a quien se haya dado de alta mientras tanto
+  const conocidos = previos.map(u => u.Email);
+
   const lanzado = guardarEnSegundoPlano({
     clave: 'usuarios', etiqueta: 'usuarios',
-    llamar: (ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko).saveBatchUsuarios(payload),
+    llamar: (ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko).saveBatchUsuarios(payload, conocidos),
+    alExito: () => window.recargarDatosApp(),
     alFallo: () => { AdminState.usuariosOriginales = previos; checkUsuariosChanges(); }
   });
   if (lanzado) {
@@ -3195,9 +3105,9 @@ function actualizarBotonGuardarCursos() {
     if (diff > 0) texto = `${diff} cursos añadidos`;
     if (diff < 0) texto = `${Math.abs(diff)} cursos eliminados`;
 
-    SaveBarManager.show(texto, guardarCambiosCursos, descartarCambiosCursos);
+    SaveBarManager.show(texto, guardarCambiosCursos, descartarCambiosCursos, 'cursos');
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('cursos');
   }
 }
 
@@ -3225,7 +3135,6 @@ function guardarCambiosCursos() {
         AdminState.cursos = JSON.parse(JSON.stringify(payload.cursos)); // evita que al cambiar de pestaña vuelva la lista antigua
       }
       if (typeof globalState !== "undefined") globalState.modoVisualizacionCursos = payload.modoVisualizacion;
-      adminHaCambiadoDatos = true;
       if (typeof window.recargarDatosApp === 'function') window.recargarDatosApp();
     },
     alFallo: () => {
@@ -3326,8 +3235,10 @@ function inicializarTramos() {
   if (!AdminState.tramos) return;
   
   // Normalizar datos (asegurar que Nombre_Tramo, nombre Y HORAS estén correctas)
+  // _originalId: con qué ID está guardado en la hoja. Un tramo nuevo no lo tiene hasta que se guarda
   AdminState.tramos = AdminState.tramos.map(t => ({
     ...t,
+    _originalId: t.id_tramo,
     Nombre_Tramo: t.Nombre_Tramo || t.nombre || '',
     nombre: t.nombre || t.Nombre_Tramo || '',
     hora_inicio: normalizarHora(t.hora_inicio),  
@@ -3442,13 +3353,6 @@ function editarTramo(index, campo, valor) {
   const tramo = AdminState.tramos[index];
   if (!tramo) return;
 
-  // Tracking de ID original
-  if (campo === 'id_tramo') {
-    if (!tramo._originalId) {
-      tramo._originalId = tramo.id_tramo;
-    }
-  }
-
   tramo[campo] = valor;
   
   // Sincronización nombre
@@ -3472,7 +3376,8 @@ function editarTramo(index, campo, valor) {
 function agregarNuevoTramo() {
   if (!AdminState.tramos) AdminState.tramos = [];
   
-  const num = AdminState.tramos.length + 1;
+  // Siguiente al mayor existente: contar filas repetía un ID si se había borrado alguna
+  const num = Math.max(0, ...AdminState.tramos.map(t => extraerNumeroTramo(t.id_tramo))) + 1;
   const nuevoId = `T-${String(num).padStart(3, '0')}`;
   
   AdminState.tramos.push({
@@ -3539,9 +3444,9 @@ function actualizarEstadoBotonGuardarTramos() {
     if (diff > 0) texto = `${diff} tramos añadidos`;
     if (diff < 0) texto = `${Math.abs(diff)} tramos eliminados`;
 
-    SaveBarManager.show(texto, guardarCambiosTramos, descartarCambiosTramos);
+    SaveBarManager.show(texto, guardarCambiosTramos, descartarCambiosTramos, 'tramos');
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('tramos');
   }
 }
 
@@ -3557,6 +3462,11 @@ function guardarCambiosTramos() {
     renderTablaTramos(); 
     return;
   }
+  const repetido = primerRepetido(AdminState.tramos.map(t => t.id_tramo));
+  if (repetido !== undefined) {
+    showToast('warning', `Hay dos tramos con el ID "${repetido}".`);
+    return;
+  }
 
   const datosAEnviar = AdminState.tramos.map(t => ({
       id_tramo: t.id_tramo,
@@ -3569,17 +3479,27 @@ function guardarCambiosTramos() {
 
   const previos = AdminState.tramosOriginales;
   const enviado = JSON.parse(JSON.stringify(AdminState.tramos));
+  const filasEnviadas = AdminState.tramos.slice();
 
   const lanzado = guardarEnSegundoPlano({
     clave: 'tramos', etiqueta: 'tramos',
     llamar: (ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko).saveBatchTramos(datosAEnviar),
     alExito: () => {
-      // El renombrado de IDs ya se aplicó: los tramos enviados dejan de tener "_originalId"
+      // El servidor también ha cambiado el ID en reservas y solicitudes
+      const nuevoId = new Map(datosAEnviar.filter(t => t._originalId && t._originalId !== t.id_tramo).map(t => [t._originalId, t.id_tramo]));
+      if (nuevoId.size) {
+        AdminState.reservas.forEach(r => { if (nuevoId.has(r.ID_Tramo)) r.ID_Tramo = nuevoId.get(r.ID_Tramo); });
+        cargarSolicitudesRecurrentesGlobal();
+      }
+      // Desde ahora el ID guardado es el enviado, aunque se haya seguido editando mientras tanto
       const enviados = new Set(datosAEnviar.map(t => t.id_tramo));
-      AdminState.tramos.forEach(t => { if (enviados.has(t.id_tramo)) delete t._originalId; });
-      if (AdminState.tramosOriginales) AdminState.tramosOriginales.forEach(t => delete t._originalId);
+      AdminState.tramos.forEach(t => {
+        const i = filasEnviadas.indexOf(t);
+        if (i !== -1) t._originalId = datosAEnviar[i].id_tramo;
+        else if (enviados.has(t.id_tramo)) t._originalId = t.id_tramo; // copias creadas al descartar
+      });
+      AdminState.tramosOriginales.forEach(t => { t._originalId = t.id_tramo; });
       checkTramosChanges();
-      adminHaCambiadoDatos = true;
       if (typeof window.recargarDatosApp === 'function') window.recargarDatosApp();
     },
     alFallo: () => { AdminState.tramosOriginales = previos; checkTramosChanges(); }
@@ -3722,9 +3642,9 @@ function checkConfigChanges() {
   ConfigState.cambiosPendientes = (actualStr !== originalStr);
   
   if (ConfigState.cambiosPendientes) {
-    SaveBarManager.show('Configuración modificada', guardarConfiguracion, descartarCambiosConfiguracion);
+    SaveBarManager.show('Configuración modificada', guardarConfiguracion, descartarCambiosConfiguracion, 'config');
   } else {
-    SaveBarManager.hide();
+    SaveBarManager.hide('config');
   }
 }
 
@@ -3860,6 +3780,7 @@ function finalizarGuardadoConfiguracion(newConfig) {
         guardadosEnCurso.config = false;
         showToast('success', 'Configuración guardada');
         AdminState.config = newConfig;
+        window.recargarDatosApp(); // límites y antelación se aplican también en la app
       } else {
         fallo(res.error);
       }
@@ -4302,25 +4223,36 @@ var adminDataLoading = false; // ¿Cargando ahora mismo?
 /* =========================================================
    8.2. FUNCIÓN DE CARGA MAESTRA (Modo Ninja 🥷)
    ========================================================= */
+var abrirAlTerminar = false;  // El admin ha pulsado el botón y espera
+
 function loadAdminData(isSilent = false) {
+  if (!isSilent && !adminDataReady) {
+    // Si la precarga ya está en marcha se espera a que termine y entonces se abre
+    abrirAlTerminar = true;
+    showLoading();
+  }
   if (adminDataReady || adminDataLoading) return;
+
+  const falloCarga = (msg) => {
+    adminDataLoading = false;
+    console.warn('No se pudieron cargar los datos de administración:', msg);
+    if (!abrirAlTerminar) return;
+    abrirAlTerminar = false;
+    hideLoading();
+    showToast('error', msg || 'Error al cargar datos');
+  };
 
   adminDataLoading = true;
 
-  if (!isSilent) showLoading(); 
-
   google.script.run
     .withSuccessHandler(function(data) {
-      if (!isSilent) hideLoading(); 
-      
       if (!data || !data.success) {
-        if (!isSilent) showToast('error', data ? (data.error || 'Error al cargar datos') : 'Error servidor');
-        adminDataLoading = false;
+        falloCarga(data && data.error);
         return;
       }
 
-      console.group(isSilent ? "✅ Precarga Admin Silenciosa Completada" : "✅ Carga Admin Usuario Completada");
-
+      // Un dato inesperado en una hoja no debe dejar el panel cargando para siempre
+      try {
       // --- 1. GUARDAR DATOS ---
       AdminState.recursos = data.recursos || [];
       AdminState.tramos = data.tramos || [];
@@ -4334,20 +4266,6 @@ function loadAdminData(isSilent = false) {
       AdminState.recursosOriginales = JSON.parse(JSON.stringify(AdminState.recursos));
       AdminState.usuariosOriginales = JSON.parse(JSON.stringify(AdminState.usuarios));
 
-      // --- 3. DISPONIBILIDAD ---
-      const dispCruda = data.disponibilidad || [];
-      AdminState.disponibilidad = dispCruda.map(d => ({
-          id_recurso: String(d.id_recurso || d.ID_Recurso || '').trim(),
-          id_tramo: String(d.id_tramo || d.ID_Tramo || '').trim(),
-          dia_semana: String(d.dia_semana || d.Dia_Semana || '').trim(),
-          permitido: String(d.permitido || d.Permitido || 'Si').trim(),
-          razon_bloqueo: String(d.razon_bloqueo || d.Razon_Bloqueo || '').trim()
-      }));
-
-      // --- 4. RENDERIZADO E INICIALIZACIÓN ---
-      // ❌ ELIMINADO: if(typeof CursosState !== 'undefined') CursosState.modoVisualizacion = data.modoVisualizacion || 'botones';
-      
-      if (typeof renderTablaRecursos === 'function') renderTablaRecursos();
       if (typeof inicializarRecursos === 'function') inicializarRecursos(); 
       if (typeof inicializarTramos === 'function') inicializarTramos(); 
       if (typeof renderSelectRecursos === 'function') renderSelectRecursos();
@@ -4360,25 +4278,27 @@ function loadAdminData(isSilent = false) {
       AdminState.cambiosPendientes = false;
       if (typeof SaveBarManager !== 'undefined') SaveBarManager.hide();
 
+      } catch (err) {
+        console.error(err);
+        falloCarga('Error al preparar los datos: ' + err.message);
+        return;
+      }
+
       adminDataReady = true; 
       adminDataLoading = false;
 
-      // --- LÓGICA VISUAL FINAL ---
-      if (!isSilent && typeof openAdminPanelUI === 'function') {
-          openAdminPanelUI();
-      } else {
-          console.log("✅ Datos Admin listos en segundo plano (Invisible)");
+      // Incidencias abiertas antes de tener los recursos en mantenimiento: se repintan
+      const secInc = document.getElementById('seccionIncidencias');
+      if (secInc && !secInc.classList.contains('hidden') && todasLasIncidencias.length) renderIncidencias();
+
+      if (abrirAlTerminar) {
+        abrirAlTerminar = false;
+        hideLoading();
+        openAdminPanelUI();
       }
-      
-      console.groupEnd();
      })
      .withFailureHandler(function(error) {
-      if (!isSilent) {
-          hideLoading();
-          showToast('error', 'Error de conexión: ' + error.message);
-      }
-      console.warn("⚠️ Fallo en precarga silenciosa:", error);
-      adminDataLoading = false;
+      falloCarga('Error de conexión: ' + error.message);
     })
     .getAdminData();
 }
@@ -4405,33 +4325,29 @@ function initAdminPrefetch() {
  * Recarga datos desde el servidor y actualiza la vista de reservas
  * Se llama automáticamente después de guardar cambios en Admin
  */
+let recargaEnCurso = false;
+let recargaPendiente = false;
+
 window.recargarDatosApp = function() {
-  console.log('🔄 Recargando datos de la aplicación principal (silencioso)...');
-  
-  // Recargar datos del servidor (SIN mostrar spinner ni toast)
+  if (recargaEnCurso) { recargaPendiente = true; return; } // una sola llamada a la vez; al acabar se repite
+  recargaEnCurso = true;
+  const version = versionReservas;
+  const fin = () => {
+    recargaEnCurso = false;
+    if (recargaPendiente) { recargaPendiente = false; window.recargarDatosApp(); }
+  };
   google.script.run
     .withSuccessHandler(function(data) {
-      if (data.success) {
-        console.log('✅ Datos recargados correctamente');
-        
-        // Actualizar globalState (si existe)
-        if (typeof globalState !== 'undefined') {
-          globalState.recursos = data.recursos || [];
-          globalState.tramos = data.tramos || [];
-          globalState.cursos = data.cursos || [];
-          globalState.usuariosMap = data.usuariosMap || {};
-          globalState.modoVisualizacionCursos = data.modoVisualizacionCursos || 'botones';
-        }
-        
-        // Re-renderizar tarjetas de recursos (si existe la función)
-        if (typeof renderRecursos === 'function') {
-          renderRecursos(data.recursos || []);
-        }
+      if (data && data.success) {
+        // Si mientras tanto se ha reservado, cancelado o guardado algo, esta respuesta ya es antigua
+        if (version !== versionReservas) recargaPendiente = true;
+        if (!recargaPendiente) onInitialDataSuccess(data);
       }
+      fin();
     })
     .withFailureHandler(function(error) {
-      console.warn('⚠️ Error al recargar vista (silencioso):', error);
-      // No mostramos nada al usuario, solo log
+      console.warn('No se pudo recargar la vista de usuario:', error);
+      fin();
     })
     .getStaticData();
 };
@@ -4470,35 +4386,9 @@ document.addEventListener('click', function(e) {
   }
 });
 
-/* ==========================================
-   9.2. FIX: FORZAR MENÚS FLOTANTES (STICKY)
-   Mueve los menús al <body> para que nada les impida flotar
-   ========================================== */
-function fixMenusFlotantes() {
-  const ids = [
-    'accionesTramosFlotante', 
-    'accionesCursosFlotante', 
-    'accionesUsuariosFlotante'
-  ];
-  
-  ids.forEach(id => {
-    const elemento = document.getElementById(id);
-    if (elemento && elemento.parentNode !== document.body) {
-      // Lo arrancamos de su cárcel y lo liberamos en el body
-      document.body.appendChild(elemento);
-    }
-  });
-}
-
-/* =========================================================
-   9.3. INICIALIZACIÓN DEL ADMIN 🚀
-   ========================================================= */
 /* =========================================================
    10. GESTIÓN DE SOLICITUDES RECURRENTES
    ========================================================= */
-
-let filtroEstadoRecurrente = 'todas';
-let busquedaRecurrente = '';
 
 /**
  * Carga las solicitudes recurrentes globales para el badge y panel de pendientes
@@ -4623,53 +4513,41 @@ async function ejecutarAprobarTodasPendientes(pendientes) {
     <div class="bg-white rounded-2xl shadow-2xl p-6 max-w-xs w-full mx-4 text-center">
       <iconify-icon icon="mdi:loading" class="text-4xl text-blue-600 animate-spin"></iconify-icon>
       <p class="mt-3 font-semibold text-gray-800">Aprobando solicitudes...</p>
-      <p id="progresoAprobacion" class="text-sm text-gray-500 mt-1">0 de ${pendientes.length}</p>
+      <p class="text-sm text-gray-500 mt-1">${pendientes.length} en total</p>
     </div>
   `;
   document.body.appendChild(overlay);
 
-  let aprobadas = 0;
-  let errores = 0;
-
-  for (const sol of pendientes) {
-    try {
-      const result = await new Promise((resolve, reject) => {
-        google.script.run
-          .withSuccessHandler(resolve)
-          .withFailureHandler(reject)
-          .aprobarSolicitudRecurrente(sol.id_solicitud);
-      });
-
-      if (result && result.success) {
-        aprobadas++;
-      } else {
-        errores++;
-      }
-    } catch (error) {
-      errores++;
-    }
-
-    // Actualizar progreso
-    const progreso = document.getElementById('progresoAprobacion');
-    if (progreso) {
-      progreso.textContent = `${aprobadas + errores} de ${pendientes.length}`;
-    }
+  let resultados = [];
+  try {
+    // Una sola llamada para todas
+    const res = await new Promise((resolve, reject) => {
+      google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(reject)
+        .aprobarSolicitudesRecurrentes(pendientes.map(sol => sol.id_solicitud));
+    });
+    if (!res || !res.success) throw new Error((res && res.error) || 'Respuesta vacía del servidor');
+    resultados = res.resultados || [];
+  } catch (error) {
+    showToast('error', 'Error al aprobar: ' + (error.message || error));
+    cargarSolicitudesRecurrentesGlobal(); // no se sabe cuáles llegaron a aprobarse
+    window.recargarDatosApp();
+    return;
+  } finally {
+    overlay.remove();
   }
 
-  // Quitar overlay
-  overlay.remove();
+  const aprobadas = resultados.filter(r => r.success);
+  const fallidas = resultados.filter(r => !r.success);
+  aprobadas.forEach(r => marcarSolicitud(r.id_solicitud, 'Aprobada'));
+  incorporarReservas([].concat(...aprobadas.map(r => r.reservas || [])));
+  recargarMatriz();
 
-  if (aprobadas > 0) {
-    showToast('success', `${aprobadas} solicitudes aprobadas`);
-  }
-  if (errores > 0) {
-    showToast('warning', `${errores} solicitudes con error`);
-  }
-
-  // Recargar datos
-  await cargarSolicitudesRecurrentesGlobal();
-  if (DispState.recursoId) {
-    cargarMatrizDisponibilidad(DispState.recursoId);
+  if (fallidas.length) {
+    showToast('warning', `${aprobadas.length} aprobadas y ${fallidas.length} con error: ${fallidas[0].error || ''}`);
+  } else {
+    showToast('success', `${aprobadas.length} solicitudes aprobadas`);
   }
 }
 
@@ -4699,45 +4577,6 @@ function actualizarBadgeRecurrentes() {
   } else {
     badge.classList.add('hidden');
   }
-}
-
-/**
- * Cancela una recurrencia aprobada
- */
-function cancelarRecurrenciaAprobada(idSolicitud) {
-  const solicitud = AdminState.solicitudesRecurrentes.find(s => s.id_solicitud === idSolicitud);
-  if (!solicitud) {
-    showToast('error', 'Solicitud no encontrada');
-    return;
-  }
-
-  mostrarConfirmacion(
-    '¿Cancelar recurrencia?',
-    `Se cancelarán todas las reservas futuras de <strong>"${escaparHTML(solicitud.nombre_recurso)}"</strong> para el usuario <strong>${escaparHTML(solicitud.nombre_usuario)}</strong>.`,
-    async () => {
-      showToast('info', 'Cancelando recurrencia...');
-
-      try {
-        const result = await new Promise((resolve, reject) => {
-          google.script.run
-            .withSuccessHandler((res) => resolve(res || { success: false, error: 'Respuesta vacía' }))
-            .withFailureHandler(reject)
-            .cancelarRecurrenciaAprobada(idSolicitud);
-        });
-
-        if (result && result.success) {
-          showToast('success', result.message || 'Recurrencia cancelada');
-          await cargarSolicitudesRecurrentes();
-          adminHaCambiadoDatos = true;
-        } else {
-          showToast('error', result?.error || 'Error al cancelar');
-        }
-      } catch (error) {
-        console.error('Error cancelando recurrencia:', error);
-        showToast('error', 'Error: ' + (error.message || error));
-      }
-    }
-  );
 }
 
 /**
@@ -4786,7 +4625,7 @@ function abrirModalGestionarSolicitud(idSolicitud) {
     diasFormateados = Array.from(diasSet).map(d => diasNombres[d] || d).join(', ');
     const tramosConNombre = Array.from(tramosSet).map(idTramo => {
       const tramo = AdminState.tramos?.find(t => t.id_tramo === idTramo);
-      return tramo?.nombre_tramo || idTramo;
+      return tramo?.Nombre_Tramo || idTramo;
     });
     tramosFormateados = tramosConNombre.join(', ');
   } else {
@@ -4800,6 +4639,7 @@ function abrirModalGestionarSolicitud(idSolicitud) {
       <p><span class="font-medium text-gray-700">Solicitante:</span> ${escaparHTML(solicitud.nombre_usuario)}</p>
       <p><span class="font-medium text-gray-700">Días:</span> ${escaparHTML(diasFormateados)}</p>
       <p><span class="font-medium text-gray-700">Tramos:</span> ${escaparHTML(tramosFormateados)}</p>
+      ${solicitud.cantidad > 1 ? `<p><span class="font-medium text-gray-700">Unidades:</span> ${parseInt(solicitud.cantidad, 10)}</p>` : ''}
       <p><span class="font-medium text-gray-700">Período:</span> ${new Date(solicitud.fecha_inicio).toLocaleDateString('es-ES')} → ${new Date(solicitud.fecha_fin).toLocaleDateString('es-ES')}</p>
       <p><span class="font-medium text-gray-700">Motivo:</span> ${escaparHTML(solicitud.motivo)}</p>
     </div>
@@ -4853,8 +4693,9 @@ async function aprobarSolicitudRecurrente() {
     if (result && result.success) {
       showToast('success', `Solicitud aprobada. Se crearon ${result.reservasCreadas || 0} reservas.`);
       cerrarModalGestionarSolicitud();
-      await cargarSolicitudesRecurrentes();
-      adminHaCambiadoDatos = true;
+      marcarSolicitud(idSolicitud, 'Aprobada');
+      incorporarReservas(result.reservas);
+      recargarMatriz();
     } else {
       showToast('error', result?.error || 'Error al aprobar');
     }
@@ -4900,15 +4741,14 @@ async function rechazarSolicitudRecurrente() {
     if (result && result.success) {
       showToast('success', 'Solicitud rechazada correctamente');
       cerrarModalGestionarSolicitud();
-      await cargarSolicitudesRecurrentes();
+      marcarSolicitud(idSolicitud, 'Rechazada');
     } else {
       showToast('error', result?.error || 'Error al rechazar');
-      btnRechazar.disabled = false;
-      btnRechazar.innerHTML = textoOriginal;
     }
   } catch (error) {
     console.error('Error al rechazar:', error);
     showToast('error', 'Error al rechazar la solicitud: ' + (error.message || error));
+  } finally {
     btnRechazar.disabled = false;
     btnRechazar.innerHTML = textoOriginal;
   }
@@ -4929,6 +4769,7 @@ async function cargarConflictosRecurso(idRecurso) {
   const spinnerAdmin = document.getElementById('spinnerConflictosAdmin');
 
   if (!idRecurso) {
+    if (spinnerAdmin) spinnerAdmin.classList.add('hidden'); // la respuesta pendiente se va a descartar
     conflictosRecurrenteAdmin = { recurrenciasOcupadas: [], nodisponibles: [] };
     generarMatrizRecurrenteAdmin();
     return;
@@ -4937,6 +4778,7 @@ async function cargarConflictosRecurso(idRecurso) {
   // Mostrar spinner
   if (spinnerAdmin) spinnerAdmin.classList.remove('hidden');
 
+  let conflictos = { recurrenciasOcupadas: [], nodisponibles: [] };
   try {
     const result = await new Promise((resolve, reject) => {
       google.script.run
@@ -4946,17 +4788,22 @@ async function cargarConflictosRecurso(idRecurso) {
     });
 
     if (result && result.success) {
-      conflictosRecurrenteAdmin = {
+      conflictos = {
         recurrenciasOcupadas: result.recurrenciasOcupadas || [],
         nodisponibles: result.nodisponibles || []
       };
-    } else {
-      conflictosRecurrenteAdmin = { recurrenciasOcupadas: [], nodisponibles: [] };
     }
   } catch (error) {
     console.error('Error cargando conflictos:', error);
-    conflictosRecurrenteAdmin = { recurrenciasOcupadas: [], nodisponibles: [] };
   }
+
+  // Ya se ha elegido otro recurso: su propia respuesta pintará la matriz
+  const elegido = document.getElementById('recDirectaRecurso')?.value;
+  if (elegido !== String(idRecurso)) {
+    if (!elegido && spinnerAdmin) spinnerAdmin.classList.add('hidden');
+    return;
+  }
+  conflictosRecurrenteAdmin = conflictos;
 
   // Ocultar spinner
   if (spinnerAdmin) spinnerAdmin.classList.add('hidden');
@@ -5032,7 +4879,7 @@ function abrirModalRecurrenteDirecta() {
   selectRecurso.innerHTML = '<option value="">Selecciona un recurso</option>';
   (AdminState.recursos || []).forEach(r => {
     if (r.estado === 'Activo') {
-      selectRecurso.innerHTML += `<option value="${r.id_recurso}">${escaparHTML(r.nombre)}</option>`;
+      selectRecurso.innerHTML += `<option value="${escaparHTML(r.id_recurso)}">${escaparHTML(r.nombre)}</option>`;
     }
   });
 
@@ -5069,7 +4916,7 @@ function abrirModalRecurrenteDirecta() {
 
   const fechaInput = document.getElementById('recDirectaFechaFin');
   if (fechaInput) {
-    const hoy = new Date().toISOString().split('T')[0];
+    const hoy = fechaLocalISO();
     fechaInput.min = hoy;
     fechaInput.value = '';
   }
@@ -5123,7 +4970,7 @@ function generarMatrizRecurrenteAdmin() {
     // Celda del tramo
     tr.innerHTML = `
       <td class="px-2 py-1.5 border-r border-gray-200 bg-gray-50">
-        <div class="text-xs font-bold text-gray-700">${escaparHTML(tramo.nombre_tramo)}</div>
+        <div class="text-xs font-bold text-gray-700">${escaparHTML(tramo.Nombre_Tramo)}</div>
         <div class="text-[10px] text-gray-400">${tramo.hora_inicio} - ${tramo.hora_fin}</div>
       </td>
     `;
@@ -5227,7 +5074,8 @@ async function guardarRecurrenteDirecta() {
 
   // Obtener selecciones del calendario (formato: "L:T001,M:T002")
   const seleccionesArray = Array.from(seleccionesRecurrenteAdmin).map(sel => {
-    const [idTramo, dia] = sel.split('-');
+    const k = sel.lastIndexOf('-'); // el ID del tramo puede llevar guion (T-006)
+    const idTramo = sel.slice(0, k), dia = sel.slice(k + 1);
     return `${dia}:${idTramo}`;
   });
 
@@ -5241,7 +5089,9 @@ async function guardarRecurrenteDirecta() {
     // Fin de curso - usar fecha de la config o 30 junio
     const config = AdminState.config || [];
     const finCursoConfig = config.find(c => c.clave === 'FECHA_FIN_CURSO');
-    fechaFin = finCursoConfig?.valor || `${new Date().getFullYear()}-06-30`;
+    const hoy = new Date();
+    // De julio en adelante, el fin de curso es el del año siguiente
+    fechaFin = finCursoConfig?.valor || `${hoy.getFullYear() + (hoy.getMonth() >= 6 ? 1 : 0)}-06-30`;
   }
 
   // Validaciones
@@ -5279,7 +5129,7 @@ async function guardarRecurrenteDirecta() {
       id_recurso: recurso,
       email_usuario: usuario,
       dias_semana: seleccionesArray.join(','), // Formato: "L:T001,M:T002"
-      fecha_inicio: new Date().toISOString().split('T')[0], // Siempre desde hoy
+      fecha_inicio: fechaLocalISO(), // Siempre desde hoy
       fecha_fin: fechaFin,
       notas_admin: notas,
       cantidad: cantidad
@@ -5298,8 +5148,9 @@ async function guardarRecurrenteDirecta() {
     if (result && result.success) {
       showToast('success', `Reservas generadas: ${result.reservasCreadas || result.reservasGeneradas || 0}`);
       cerrarModalRecurrenteDirecta();
-      await cargarSolicitudesRecurrentes();
-      adminHaCambiadoDatos = true;
+      incorporarReservas(result.reservas);
+      cargarSolicitudesRecurrentes();
+      recargarMatriz();
     } else {
       showToast('error', result?.error || 'Error al crear reservas');
     }
@@ -5339,18 +5190,24 @@ async function abrirModalHistorialRecurrencias() {
 
   modal.classList.remove('hidden');
 
-  // Mostrar loading
-  document.getElementById('listaHistorialRecurrencias').innerHTML = `
-    <div class="text-center py-8 text-gray-400">
-      <iconify-icon icon="mdi:loading" class="text-3xl animate-spin"></iconify-icon>
-      <p class="mt-2 text-sm">Cargando historial...</p>
-    </div>
-  `;
-
   // Resetear filtros
   filtroHistorialActual = 'todas';
   document.getElementById('busquedaHistorial').value = '';
   actualizarBotonesFiltroHistorial();
+
+  // Lo que ya está en memoria se ve al instante; el servidor lo pone al día por detrás
+  const enMemoria = AdminState.solicitudesRecurrentes || [];
+  if (enMemoria.length) {
+    datosHistorialRecurrencias = enMemoria;
+    renderizarHistorialRecurrencias();
+  } else {
+    document.getElementById('listaHistorialRecurrencias').innerHTML = `
+      <div class="text-center py-8 text-gray-400">
+        <iconify-icon icon="mdi:loading" class="text-3xl animate-spin"></iconify-icon>
+        <p class="mt-2 text-sm">Cargando historial...</p>
+      </div>
+    `;
+  }
 
   try {
     // Cargar solicitudes del backend
@@ -5362,7 +5219,8 @@ async function abrirModalHistorialRecurrencias() {
     });
 
     if (result && result.success) {
-      datosHistorialRecurrencias = result.solicitudes || [];
+      datosHistorialRecurrencias = AdminState.solicitudesRecurrentes = result.solicitudes || [];
+      actualizarBadgeRecurrentes();
       renderizarHistorialRecurrencias();
     } else {
       document.getElementById('listaHistorialRecurrencias').innerHTML = `
@@ -5401,10 +5259,6 @@ function actualizarBotonesFiltroHistorial() {
       esFiltroActivo ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
     }`;
   });
-}
-
-function filtrarHistorialRecurrencias() {
-  renderizarHistorialRecurrencias();
 }
 
 function renderizarHistorialRecurrencias() {
@@ -5507,7 +5361,7 @@ function renderizarHistorialRecurrencias() {
       <div class="px-6 py-4 border-b border-gray-100 hover:bg-gray-50/50 transition-colors flex items-center gap-4 cursor-pointer"
            onclick="abrirDetalleDesdeHistorial('${sol.id_solicitud}')">
         <div class="p-2 rounded-lg bg-gray-100 text-gray-600 shrink-0">
-          <iconify-icon icon="${iconoRecurso}" class="text-xl"></iconify-icon>
+          <iconify-icon icon="${escaparHTML(iconoRecurso)}" class="text-xl"></iconify-icon>
         </div>
         <div class="flex-1 min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
@@ -5541,7 +5395,7 @@ function abrirDetalleDesdeHistorial(idSolicitud) {
   const sol = datosHistorialRecurrencias.find(s => s.id_solicitud === idSolicitud);
   if (!sol) {
     console.error('Solicitud no encontrada en historial:', idSolicitud);
-    mostrarToast('Solicitud no encontrada', 'error');
+    showToast('error', 'Solicitud no encontrada');
     return;
   }
 

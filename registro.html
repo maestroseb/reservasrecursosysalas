@@ -80,7 +80,6 @@
       document.getElementById('formSection').classList.add('hidden');
       document.getElementById('statusSection').classList.remove('hidden');
 
-      // Enviamos AMBOS datos al servidor
       google.script.run
         .withSuccessHandler(() => {
            document.getElementById('spinner').classList.add('hidden');
@@ -93,7 +92,7 @@
            document.getElementById('statusSection').classList.add('hidden');
            alert("Error: " + err.message);
         })
-        .procesarSolicitudRegistro(nombre, email); // Pasamos el email también
+        .procesarSolicitudRegistro(nombre); // el correo lo toma el servidor de la sesión
     }
   </script>
 </body>

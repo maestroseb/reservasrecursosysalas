@@ -8,7 +8,7 @@
  */
 
 // Versión de la aplicación (se muestra al pie de la página)
-const APP_VERSION = '1.6.1';
+const APP_VERSION = '1.7.0';
 
 function getDB() {
   return SpreadsheetApp.getActiveSpreadsheet();
@@ -30,7 +30,7 @@ const SHEETS = {
 };
 
 const CACHE_KEYS = {
-  DISPONIBILIDAD: 'DISP_',
+  DISPONIBILIDAD: 'BLOQUEOS_V1',
   CONFIGURACION: "configuracion_v1"
 };
 
@@ -247,30 +247,65 @@ function sheetToObjects(sheet) {
   const ss = getDB();
   const spreadsheetTimezone = ss.getSpreadsheetTimeZone();
 
-  return data.map(row => {
-    const obj = {};
-    headers.forEach((header, index) => {
-      let value = row[index];
-      if (value instanceof Date) {
-        if (header === 'fecha') {
-          obj[header] = Utilities.formatDate(value, spreadsheetTimezone, "yyyy-MM-dd");
-        } else if (header === 'hora_inicio' || header === 'hora_fin') {
-          obj[header] = Utilities.formatDate(value, spreadsheetTimezone, "HH:mm");
-        } else {
-          obj[header] = value.toISOString();
-        }
-      } else {
-        obj[header] = value;
-      }
-    });
-    return obj;
+  return data.map(row => filaAObjeto_(row, headers, spreadsheetTimezone));
+}
+
+function filaAObjeto_(row, headers, tz) {
+  const obj = {};
+  headers.forEach((header, index) => {
+    const value = row[index];
+    if (value instanceof Date) {
+      if (header === 'fecha') obj[header] = formatearFecha_(value, tz, "yyyy-MM-dd");
+      else if (header === 'hora_inicio' || header === 'hora_fin') obj[header] = formatearFecha_(value, tz, "HH:mm");
+      else obj[header] = value.toISOString();
+    } else {
+      obj[header] = value;
+    }
   });
+  return obj;
+}
+
+// Utilities.formatDate es una llamada lenta y las mismas fechas se repiten mucho: se memoriza por petición
+const FORMATOS_FECHA_ = {};
+function formatearFecha_(fecha, tz, formato) {
+  const clave = formato + '|' + tz + '|' + fecha.getTime();
+  if (FORMATOS_FECHA_[clave] === undefined) FORMATOS_FECHA_[clave] = Utilities.formatDate(fecha, tz, formato);
+  return FORMATOS_FECHA_[clave];
+}
+
+// Memoria de la petición en curso (cada ejecución de Apps Script empieza vacía).
+// Evita releer la misma hoja o caché varias veces; purgarCache() la vacía.
+let MEMO_ = { auth: {}, estaticos: null, config: null };
+
+// Un texto que empieza por "=" se guardaría como fórmula en la hoja: se fuerza a texto
+function textoSeguro_(v) {
+  return (typeof v === 'string' && v.charAt(0) === '=') ? "'" + v : v;
+}
+
+// Guarda en caché lo leído de la hoja solo si nadie ha purgado mientras se leía:
+// si no, una lectura lenta volvería a dejar en caché los datos antiguos.
+function versionCache_() {
+  return CacheService.getScriptCache().get('VERSION_CACHE') || '';
+}
+
+function guardarEnCache_(clave, valor, segundos, version) {
+  try {
+    if (versionCache_() === version) CacheService.getScriptCache().put(clave, JSON.stringify(valor), segundos);
+  } catch (e) {
+    Logger.log('⚠️ No se pudo guardar en caché ' + clave + ': ' + e.message);
+  }
 }
 
 /* ===========================================
    SISTEMA DE AUTORIZACIÓN (BLINDADO)
    =========================================== */
-function checkUserAuthorization(emailUser) {
+function checkUserAuthorization_(emailUser) {
+  const clave = String(emailUser || '').toLowerCase().trim();
+  if (!MEMO_.auth[clave]) MEMO_.auth[clave] = leerAutorizacion_(emailUser);
+  return MEMO_.auth[clave];
+}
+
+function leerAutorizacion_(emailUser) {
   try {
     const ss = getDB();
     const sheet = ss.getSheetByName(SHEETS.USUARIOS);
@@ -363,7 +398,7 @@ function checkUserAuthorization(emailUser) {
    GESTIÓN DE CACHÉ
    ============================================ */
 
-const CACHE_KEY_STATIC = "STATIC_DATA_V6_FULL"; // Clave única
+const CACHE_KEY_STATIC = "STATIC_DATA_V7"; // Clave única
 const CACHE_TIME = 21600; // 6 Horas
 
 /**
@@ -371,6 +406,11 @@ const CACHE_TIME = 21600; // 6 Horas
  * Separado de getStaticData para que reservar / purgar caché no relean también las reservas.
  */
 function getDatosEstaticos_() {
+  if (!MEMO_.estaticos) MEMO_.estaticos = leerDatosEstaticos_();
+  return MEMO_.estaticos;
+}
+
+function leerDatosEstaticos_() {
   // 2. CACHÉ DE DATOS ESTÁTICOS
   const cache = CacheService.getScriptCache();
   const cachedJSON = cache.get(CACHE_KEY_STATIC);
@@ -388,12 +428,14 @@ function getDatosEstaticos_() {
     configuracion = staticData.configuracion || {};  // ✅ AÑADIDO
   } else {
     Logger.log("🔄 Generando datos estáticos desde Excel...");
+    const version = versionCache_();
     const ss = getDB();
 
     // RECURSOS (solo activos)
     const sheetRecursos = ss.getSheetByName(SHEETS.RECURSOS);
     recursos = sheetToObjects(sheetRecursos)
-      .filter(r => r.estado && r.estado.toLowerCase() === 'activo');
+      .filter(r => r.estado && r.estado.toLowerCase() === 'activo')
+      .map(r => ({ ...r, id_recurso: String(r.id_recurso).trim() }));
 
     // TRAMOS (con normalización de campos)
     const sheetTramos = ss.getSheetByName(SHEETS.TRAMOS);
@@ -410,7 +452,7 @@ function getDatosEstaticos_() {
         t.hora_final || t.fin || '';
 
       return {
-        id_tramo: t.id_tramo || t.idtramo || t.id || Object.values(t)[0],
+        id_tramo: String(t.id_tramo || t.idtramo || t.id || Object.values(t)[0]).trim(), // un ID "7" llega como número
         nombre_tramo: nombreCampo,
         hora_inicio: horainicioCampo,
         hora_fin: horafinCampo,
@@ -434,7 +476,7 @@ function getDatosEstaticos_() {
 
     if (sheetCursos) {
       const modoViz = sheetCursos.getRange('D1').getValue();
-      cursosData.modoVisualizacion = modoViz && modoViz.toString().toLowerCase() === 'listado' ? 'listado' : 'botones';
+      cursosData.modoVisualizacion = /^lista(do)?$/i.test(String(modoViz).trim()) ? 'lista' : 'botones';
 
       const allCursos = sheetToObjects(sheetCursos);
       cursosData.cursos = allCursos
@@ -473,12 +515,7 @@ function getDatosEstaticos_() {
       configuracion  // ✅ AÑADIDO
     };
 
-    try {
-      cache.put(CACHE_KEY_STATIC, JSON.stringify(dataToCache), CACHE_TIME);
-      Logger.log(`💾 Cache V6 guardado: ${recursos.length} recursos, ${tramos.length} tramos`);
-    } catch (e) {
-      Logger.log("⚠️ Error guardando caché: " + e.message);
-    }
+    guardarEnCache_(CACHE_KEY_STATIC, dataToCache, CACHE_TIME, version);
   }
 
   return { recursos, tramos, usuariosMap, cursos, modoVisualizacionCursos, configuracion };
@@ -494,7 +531,7 @@ function getStaticData() {
   try {
     // 1. AUTORIZACIÓN (necesaria para el frontend)
     const email = emailActual_();
-    const auth = checkUserAuthorization(email);
+    const auth = checkUserAuthorization_(email);
     // Los no registrados (pantalla de registro) no deben poder leer reservas ni emails de otros
     if (!auth || !auth.isAuthorized) {
       throw new Error("No tienes acceso al sistema.");
@@ -508,7 +545,7 @@ function getStaticData() {
     // 3. RESERVAS FRESCAS (SIEMPRE desde Excel)
     // (antes se leía la hoja Reservas dos veces: una para todas y otra para las mías)
     const objsReservas = leerReservasObjetos_();
-    const reservas = getActiveReservations_(objsReservas);
+    const reservas = getActiveReservations_(objsReservas, email);
 
     // 4. MIS RESERVAS ACTIVAS
     const misReservasActivas = getMyActiveReservationsData_(email, objsReservas);
@@ -555,7 +592,8 @@ function getStaticData() {
       reservas: reservas,
       misReservasActivas: misReservasActivas,
       misRecurrencias: misRecurrencias,
-      configuracion: configuracion  // ✅ AÑADIDO
+      configuracion: configuracion,
+      disponibilidad: getBloqueos_()
     };
 
   } catch (error) {
@@ -580,79 +618,58 @@ function anadirFilas_(sheet, filas) {
   sheet.getRange(inicio, 1, filas.length, filas[0].length).setValues(filas);
 }
 
-// Lee la hoja Reservas como objetos (una sola lectura reutilizable dentro de la misma petición)
+// Reservas confirmadas de hoy en adelante, como objetos con todas las columnas.
+// El histórico se descarta ANTES de convertir fechas: así el coste no crece con los cursos pasados.
 function leerReservasObjetos_() {
-  const sheetReservas = getDB().getSheetByName(SHEETS.RESERVAS);
-  if (!sheetReservas || sheetReservas.getLastRow() < 2) return [];
-  return sheetToObjects(sheetReservas);
-}
+  const sheet = getDB().getSheetByName(SHEETS.RESERVAS);
+  if (!sheet || sheet.getLastRow() < 2) return [];
 
-// todasLasReservas (opcional): resultado de leerReservasObjetos_() para no volver a leer la hoja
-function getActiveReservations_(todasLasReservas) {
-  if (!todasLasReservas) todasLasReservas = leerReservasObjetos_();
+  const data = sheet.getDataRange().getValues();
+  const headers = data.shift().map(h => h.toString().trim().toLowerCase());
+  const colFecha = headers.indexOf('fecha');
+  const colEstado = headers.indexOf('estado');
+  if (colFecha === -1 || colEstado === -1) return [];
 
+  const tz = getDB().getSpreadsheetTimeZone();
   const hoy = new Date();
   hoy.setHours(0, 0, 0, 0);
+  const margen = hoy.getTime() - 48 * 3600 * 1000; // criba rápida; la comparación exacta va después
 
-  const reservasActivas = todasLasReservas.filter(r => {
-    if (!r.fecha || !r.estado) return false;
-
-    // Pequeña mejora de seguridad para fechas:
-    // A veces Sheets devuelve un objeto Date, a veces String. Esto lo unifica:
-    let fechaStr = r.fecha;
-    if (r.fecha instanceof Date) {
-      fechaStr = r.fecha.toISOString().split('T')[0]; // Convierte a YYYY-MM-DD
-    }
-
-    const fechaReserva = new Date(fechaStr + "T12:00:00Z");
-    return r.estado.toLowerCase() === 'confirmada' && fechaReserva >= hoy;
+  const activas = [];
+  data.forEach(row => {
+    if (!row[colFecha] || String(row[colEstado]).toLowerCase().trim() !== 'confirmada') return;
+    if (row[colFecha] instanceof Date && row[colFecha].getTime() < margen) return;
+    const r = filaAObjeto_(row, headers, tz);
+    r.id_tramo = String(r.id_tramo).trim();
+    r.id_recurso = String(r.id_recurso).trim();
+    if (new Date(r.fecha + "T12:00:00Z") >= hoy) activas.push(r);
   });
+  return activas;
+}
 
-  return reservasActivas.map(r => ({
+// reservasLeidas (opcional): resultado de leerReservasObjetos_() para no volver a leer la hoja
+// soloNotasDe (opcional): email del destinatario; las notas de los demás no se envían
+function getActiveReservations_(reservasLeidas, soloNotasDe) {
+  const yo = soloNotasDe && String(soloNotasDe).toLowerCase();
+  return (reservasLeidas || leerReservasObjetos_()).map(r => ({
     id_reserva: r.id_reserva,
     id_recurso: r.id_recurso,
     email_usuario: r.email_usuario,
-    fecha: r.fecha, // Puedes devolver el objeto Date original o formatearlo
+    fecha: r.fecha,
     id_tramo: r.id_tramo,
     cantidad: parseInt(r.cantidad, 10) || 1,
     estado: r.estado,
-    notas: r.notas || '',
+    notas: (!yo || String(r.email_usuario).toLowerCase() === yo) ? (r.notas || '') : '',
     curso: r.curso || '',
     id_solicitud_recurrente: r.id_solicitud_recurrente || ''
   }));
 }
 
-/* ============================================
-   OBTENER RESERVAS ACTIVAS DEL USUARIO (PARA CARGA INICIAL)
-   ============================================ */
-function getMyActiveReservationsData_(userEmail, todasLasReservas) {
-  try {
-    const allReservas = todasLasReservas || leerReservasObjetos_();
-
-    const hoy = new Date();
-    hoy.setHours(0, 0, 0, 0);
-
-    const myReservations = allReservas.filter(r => {
-      if (!r.email_usuario || !r.fecha || !r.estado) return false;
-      const fechaReserva = new Date(r.fecha + "T12:00:00Z");
-      return r.email_usuario.toLowerCase() === userEmail.toLowerCase() &&
-        r.estado.toLowerCase() === 'confirmada' &&
-        fechaReserva >= hoy;
-    });
-
-    myReservations.sort((a, b) => {
-      const dateA = new Date(a.fecha);
-      const dateB = new Date(b.fecha);
-      return dateA - dateB;
-    });
-
-    Logger.log(`✅ Cargadas ${myReservations.length} reservas para ${userEmail}`);
-    return myReservations;
-
-  } catch (error) {
-    Logger.log(`Error en getMyActiveReservationsData: ${error.message}`);
-    return [];
-  }
+function getMyActiveReservationsData_(userEmail, reservasLeidas) {
+  const email = String(userEmail).toLowerCase();
+  return reservasLeidas
+    .filter(r => String(r.email_usuario || '').toLowerCase() === email)
+    .sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
 }
 
 /* ============================================
@@ -737,7 +754,7 @@ function doGetInterno_(e) {
   Logger.log("Email detectado: " + userEmail);
 
   // Verificar permisos
-  const authResult = checkUserAuthorization(userEmail);
+  const authResult = checkUserAuthorization_(userEmail);
   Logger.log("¿Está autorizado?: " + authResult.isAuthorized);
 
   // 🔐 Google no nos da el email (otro dominio, cuentas @gmail.com...) -> acceso con código por email
@@ -774,7 +791,6 @@ function doGetInterno_(e) {
 
   // Variables para HTML
   template.userNameForHtml = authResult.userName || userEmail;
-  template.userEmailForHtml = userEmail;
   template.appName = appConfig.appName || "Sistema de Reservas";
   template.logoUrl = appConfig.logoUrl || "";
   template.appVersion = APP_VERSION;
@@ -785,6 +801,12 @@ function doGetInterno_(e) {
   template.isAdminForJs = authResult.isAdmin ? 'true' : 'false';
   template.sessionToken = tokenSesion; // solo con acceso por código (vacío si entra con Google)
   template.appUrl = ScriptApp.getService().getUrl();
+  // Los datos viajan dentro de la propia página: se ahorra una llamada completa al servidor al abrir.
+  // Se escapan < y los separadores de línea para poder incrustarlos en un <script>.
+  const datos = getStaticData();
+  template.datosInicialesJs = datos.success
+    ? JSON.stringify(datos).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+    : 'null'; // el cliente los pedirá con getStaticData()
 
   return template.evaluate()
     .setTitle(appConfig.appName || "Sistema de Reservas")
@@ -793,155 +815,85 @@ function doGetInterno_(e) {
 }
 
 /* ============================================
-   CARGA DE DATOS INICIALES (TU LÓGICA EXACTA + VELOCIDAD CACHÉ 🚀)
+   DISPONIBILIDAD + RESERVAS DE UN RECURSO
    ============================================ */
 
-// Función separada para Reservas (No cacheable)
-function getReservasFrescas_() {
-  return getActiveReservations_();
-}
-
-
-function cargarDisponibilidadRecurso(recursoId) {
+// Refresco en segundo plano al abrir un recurso: bloqueos y reservas al día
+function cargarDisponibilidadRecurso() {
   try {
-    if (!recursoId) {
-      throw new Error("ID de recurso no proporcionado");
+    if (!checkUserAuthorization_(emailActual_()).isAuthorized) {
+      throw new Error("No tienes acceso al sistema.");
     }
-
-    const disponibilidad = getDisponibilidadRecurso(recursoId);
-    Logger.log(`Cargada disponibilidad para ${recursoId}: ${disponibilidad.length} registros`);
-
-    // Incluir reservas frescas para que el cliente siempre tenga datos actualizados
-    const reservas = getReservasFrescas_();
-
-    return {
-      success: true,
-      disponibilidad: disponibilidad,
-      reservas: reservas
-    };
+    return { success: true, disponibilidad: getBloqueos_(), reservas: getActiveReservations_(null, emailActual_()) };
   } catch (e) {
     Logger.log(`Error en cargarDisponibilidadRecurso: ${e.message}`);
-    return {
-      success: false,
-      error: e.message
-    };
+    return { success: false, error: e.message };
   }
 }
 
-/* ============================================
-   GESTIÓN DE DISPONIBILIDAD Y VALIDACIÓN (CORREGIDO ✅)
-   ============================================ */
-
-function getDisponibilidadRecurso(recursoId) {
+/**
+ * Tramos bloqueados de TODOS los recursos (caché 30 min). Lo que no aparece aquí está permitido.
+ * Se envía con la carga inicial para que abrir un recurso sea instantáneo.
+ */
+function getBloqueos_() {
   const cache = CacheService.getScriptCache();
-  const cacheKey = CACHE_KEYS.DISPONIBILIDAD + recursoId;
-  const cached = cache.get(cacheKey);
+  const cached = cache.get(CACHE_KEYS.DISPONIBILIDAD);
+  if (cached) return JSON.parse(cached);
 
-  if (cached != null) {
-    return JSON.parse(cached);
-  }
+  const version = versionCache_();
+  const sheet = getDB().getSheetByName(SHEETS.DISPONIBILIDAD);
+  const numFilas = sheet ? sheet.getLastRow() - 1 : 0;
+  const data = numFilas > 0 ? sheet.getRange(2, 1, numFilas, 6).getValues() : [];
 
-  const ss = getDB();
-  const sheet = ss.getSheetByName(SHEETS.DISPONIBILIDAD);
-
-  // 🛑 CORRECCIÓN DE SEGURIDAD:
-  // Si la hoja está vacía (solo cabecera), devolvemos array vacío y guardamos en caché
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) {
-    const emptyResult = [];
-    cache.put(cacheKey, JSON.stringify(emptyResult), CACHE_TIMES.DISPONIBILIDAD);
-    return emptyResult;
-  }
-
-  // Ahora es seguro leer porque sabemos que hay datos
-  const data = sheet.getRange(2, 1, lastRow - 1, 6).getValues();
-
-  // ID del recurso limpio para comparar
-  const targetId = String(recursoId).trim();
-
-  const disponibilidadRecurso = data
-    .filter(row => String(row[0]).trim() === targetId)
-    .map(row => {
-      let diaRaw = String(row[1]).trim();
-      let diaNormalizado = diaRaw;
-
-      if (diaRaw.match(/^Lunes/i)) diaNormalizado = "1";
-      else if (diaRaw.match(/^Martes/i)) diaNormalizado = "2";
-      else if (diaRaw.match(/^Mi[eé]rcoles/i)) diaNormalizado = "3";
-      else if (diaRaw.match(/^Jueves/i)) diaNormalizado = "4";
-      else if (diaRaw.match(/^Viernes/i)) diaNormalizado = "5";
-      else if (diaRaw.match(/^S[aá]bado/i)) diaNormalizado = "6";
-      else if (diaRaw.match(/^Domingo/i)) diaNormalizado = "7";
-
-      const permitidoRaw = String(row[4]).toLowerCase().trim();
-      const esSi = (permitidoRaw === 'si' || permitidoRaw === 'sí' || permitidoRaw === 'true' || permitidoRaw === '1' || permitidoRaw === 'yes');
-
-      return {
-        id_recurso: String(row[0]).trim(),
-        dia_semana: diaNormalizado,
-        id_tramo: String(row[2]).trim(),
-        permitido: esSi ? 'si' : 'no',
-        razon_bloqueo: String(row[5])
-      };
+  const dias = [/lunes/i, /martes/i, /mi[eé]rcoles/i, /jueves/i, /viernes/i, /s[aá]bado/i, /domingo/i];
+  const bloqueos = [];
+  data.forEach(row => {
+    const idRecurso = String(row[0]).trim();
+    if (!idRecurso || estaPermitido_(row[4])) return;
+    const dia = String(row[1]).trim();
+    const n = dias.findIndex(re => re.test(dia));
+    bloqueos.push({
+      id_recurso: idRecurso,
+      dia_semana: n === -1 ? dia : String(n + 1),
+      id_tramo: String(row[2]).trim(),
+      permitido: 'no',
+      razon_bloqueo: String(row[5])
     });
+  });
 
-  cache.put(cacheKey, JSON.stringify(disponibilidadRecurso), CACHE_TIMES.DISPONIBILIDAD);
-  return disponibilidadRecurso;
+  guardarEnCache_(CACHE_KEYS.DISPONIBILIDAD, bloqueos, CACHE_TIMES.DISPONIBILIDAD, version);
+  return bloqueos;
 }
 
 /* ============================================
    VALIDACIÓN DE DISPONIBILIDAD (LÓGICA PERMISIVA ✅)
    ============================================ */
-function checkAvailability(recursoId, fechaISO, tramoId, cantidadPedida, recurso = null, staticData = null, reservasActivasPrevias = null) {
+function checkAvailability_(fechaISO, tramoId, cantidadPedida, recurso, reservasActivas, bloqueos) {
+  const recursoId = String(recurso.id_recurso).trim();
 
-  // ✅ Solo cargar si no se pasaron como parámetro
-  if (!staticData) {
-    staticData = getDatosEstaticos_();
-  }
-
-  if (!recurso) {
-    recurso = staticData.recursos.find(r => String(r.id_recurso) === String(recursoId));
-    if (!recurso) throw new Error("El recurso no existe.");
-  }
-
-  // 1. Validar que el Recurso está activo
-  if (recurso.estado && recurso.estado.toLowerCase() !== 'activo') {
-    throw new Error("El recurso no está activo.");
-  }
-
-  // 2. Validar Bloqueos Administrativos (Disponibilidad)
-  const disponibilidadRecurso = getDisponibilidadRecurso(recursoId);
-
+  // 1. Bloqueos administrativos (Disponibilidad)
   const fecha = new Date(fechaISO + "T12:00:00Z");
   let diaSemanaJS = fecha.getDay();
   let diaSemanaGoogle = (diaSemanaJS === 0) ? 7 : diaSemanaJS;
   const diaSemanaStr = diaSemanaGoogle.toString();
 
-  const bloqueoEncontrado = disponibilidadRecurso.find(d => {
+  const bloqueoEncontrado = bloqueos.find(d => {
     const diaDisp = String(d.dia_semana).trim();
     const diaCoincide = diaDisp === diaSemanaStr || diaDisp.startsWith(diaSemanaStr + " ");
-    return diaCoincide && String(d.id_tramo) === String(tramoId) && d.permitido === 'no';
+    return String(d.id_recurso) === recursoId && diaCoincide && String(d.id_tramo) === String(tramoId).trim();
   });
 
   if (bloqueoEncontrado) {
-    const razon = bloqueoEncontrado.razon_bloqueo || "Tramo bloqueado por administración.";
-    throw new Error(razon);
+    throw new Error(bloqueoEncontrado.razon_bloqueo || "Tramo bloqueado por administración.");
   }
 
-  // 3. Validar Ocupación
-  const reservasActivas = reservasActivasPrevias || getActiveReservations_();
-
+  // 2. Ocupación
   let cantidadReservada = 0;
 
   reservasActivas.forEach(r => {
-    let fechaR = r.fecha;
-    if (fechaR instanceof Date) {
-      fechaR = Utilities.formatDate(fechaR, Session.getScriptTimeZone(), "yyyy-MM-dd");
-    }
-
-    if (String(r.id_recurso) === String(recursoId) &&
-      fechaR === fechaISO &&
-      String(r.id_tramo) === String(tramoId)) {
+    if (String(r.id_recurso).trim() === recursoId &&
+      r.fecha === fechaISO &&
+      String(r.id_tramo).trim() === String(tramoId).trim()) {
       cantidadReservada += (parseInt(r.cantidad, 10) || 1);
     }
   });
@@ -981,10 +933,10 @@ function crearReservasMultitramo(reservaData, tramoIds) {
     if (new Set(ids).size !== ids.length) throw new Error("Hay tramos repetidos.");
 
     if (ids.length > 1) {
-      if (getConfigValue('permitir_multitramo', false) !== true) {
+      if (getConfigValue_('permitir_multitramo', false) !== true) {
         throw new Error("La reserva de varios tramos seguidos no está activada.");
       }
-      const maxTramos = parseInt(getConfigValue('max_tramos_simultaneos', 1), 10) || 1;
+      const maxTramos = parseInt(getConfigValue_('max_tramos_simultaneos', 1), 10) || 1;
       if (ids.length > maxTramos) {
         throw new Error(`Solo puedes reservar hasta ${maxTramos} tramos seguidos.`);
       }
@@ -1010,6 +962,17 @@ function crearReservasMultitramo(reservaData, tramoIds) {
  * antes de escribir nada y con el lock cogido; las filas se escriben de una vez.
  */
 function crearReservas_(reservaData, tramoIds) {
+  // Lo que no depende de Reservas se carga antes del bloqueo, para retenerlo el menor tiempo posible
+  const email = emailActual_();
+  const authResult = checkUserAuthorization_(email);
+  if (!authResult.isAuthorized) {
+    return { success: false, message: "Tu sesión ha caducado o ya no tienes permisos." };
+  }
+  // Deja la caché preparada para que dentro del bloqueo la lectura sea inmediata
+  getDatosEstaticos_();
+  getBloqueos_();
+  getConfiguracion_();
+
   const lock = LockService.getScriptLock();
 
   try {
@@ -1019,15 +982,17 @@ function crearReservas_(reservaData, tramoIds) {
   }
 
   try {
-    const email = emailActual_();
-    const authResult = checkUserAuthorization(email);
-    if (!authResult.isAuthorized) {
-      throw new Error("Tu sesión ha caducado o ya no tienes permisos.");
-    }
+    // Se vuelve a leer con el bloqueo: un administrador ha podido cambiar algo durante la espera
+    MEMO_.estaticos = MEMO_.config = null;
+    const staticData = getDatosEstaticos_();
+    const bloqueos = getBloqueos_();
 
     const { recursoId, recursoNombre, fechaISO, tramoNombre, notas, curso } = reservaData;
     tramoIds = (tramoIds || []).map(t => String(t || '').trim()).filter(Boolean);
     if (tramoIds.length === 0) throw new Error("Debes seleccionar un tramo.");
+    if (tramoIds.some(t => !staticData.tramos.some(x => String(x.id_tramo).trim() === t))) {
+      throw new Error("El horario ha cambiado. Recarga la página y vuelve a elegir el tramo.");
+    }
 
     // Cantidad: entero >= 1 (una cantidad negativa "liberaba" aforo en recursos agrupados)
     const cantidad = parseInt(reservaData.cantidad, 10) || 1;
@@ -1040,7 +1005,7 @@ function crearReservas_(reservaData, tramoIds) {
     }
 
     // exigir_motivo (Config): las notas pasan a ser obligatorias
-    if (getConfigValue('exigir_motivo', false) === true && !String(notas || '').trim()) {
+    if (getConfigValue_('exigir_motivo', false) === true && !String(notas || '').trim()) {
       throw new Error("Indica en las notas para qué es la reserva.");
     }
 
@@ -1051,7 +1016,6 @@ function crearReservas_(reservaData, tramoIds) {
     tramoIds.forEach(t => validarAntelacionMinima(fechaISO, t));
     validarLimiteReservas(email, reservasActivas, tramoIds.length); // cada tramo cuenta como una reserva
 
-    const staticData = getDatosEstaticos_();
     const recurso = staticData.recursos.find(r => String(r.id_recurso) === String(recursoId));
 
     if (!recurso) {
@@ -1060,7 +1024,7 @@ function crearReservas_(reservaData, tramoIds) {
 
     tramoIds.forEach(t => {
       try {
-        checkAvailability(recursoId, fechaISO, t, cantidad, recurso, staticData, reservasActivas);
+        checkAvailability_(fechaISO, t, cantidad, recurso, reservasActivas, bloqueos);
       } catch (errDisp) {
         if (tramoIds.length === 1) throw errDisp;
         const tr = staticData.tramos.find(x => String(x.id_tramo).trim() === t);
@@ -1094,8 +1058,8 @@ function crearReservas_(reservaData, tramoIds) {
       if (headerMap['id_tramo'] !== undefined) fila[headerMap['id_tramo']] = tramoId;
       if (headerMap['cantidad'] !== undefined) fila[headerMap['cantidad']] = cantidad;
       if (headerMap['estado'] !== undefined) fila[headerMap['estado']] = "Confirmada";
-      if (headerMap['notas'] !== undefined) fila[headerMap['notas']] = notas;
-      if (headerMap['curso'] !== undefined) fila[headerMap['curso']] = curso;
+      if (headerMap['notas'] !== undefined) fila[headerMap['notas']] = textoSeguro_(notas);
+      if (headerMap['curso'] !== undefined) fila[headerMap['curso']] = textoSeguro_(curso);
       if (headerMap['timestamp'] !== undefined) fila[headerMap['timestamp']] = timestamp;
       filas.push(fila);
 
@@ -1131,12 +1095,9 @@ function crearReservas_(reservaData, tramoIds) {
       day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
     });
 
-    // ✅ Limpiar caché de disponibilidad del recurso.
-    // (La caché estática NO contiene reservas: borrarla solo obligaba a releer todas las hojas.)
-    const cache = CacheService.getScriptCache();
-    cache.remove(CACHE_KEYS.DISPONIBILIDAD + recursoId);
-
-    // Las filas ya están escritas: liberamos el lock antes de enviar el email (lento)
+    // flush: los cambios deben estar en la hoja ANTES de soltar el lock; si no, otra reserva
+    // simultánea podría leerla sin ellos y ocupar el mismo hueco. El email (lento) va después.
+    SpreadsheetApp.flush();
     lock.releaseLock();
 
     sendConfirmationEmail_(email, authResult.userName, {
@@ -1208,7 +1169,7 @@ function sendConfirmationEmail_(email, userName, details) {
     }
 
     const cuerpoHtml = `
-      <p>¡Hola ${userName || ''}!</p>
+      <p>¡Hola ${escHtml_(userName)}!</p>
       <p>Tu reserva ha sido confirmada con éxito.</p>
       <hr>
       <ul>
@@ -1231,8 +1192,8 @@ function sendConfirmationEmail_(email, userName, details) {
     };
 
     // Añadir BCC solo si el admin lo tiene activado y hay email configurado
-    const adminEmail = getConfigValue('email_admin', '');
-    const recibirCopia = getConfigValue('admin_recibir_copia_reservas', false);
+    const adminEmail = getConfigValue_('email_admin', '');
+    const recibirCopia = getConfigValue_('admin_recibir_copia_reservas', false);
     if (adminEmail && recibirCopia === true) {
       emailOptions.bcc = adminEmail;
     }
@@ -1249,129 +1210,90 @@ function sendConfirmationEmail_(email, userName, details) {
    ============================================ */
 
 function cancelarReservaCliente(reservaId) {
-  const lock = LockService.getScriptLock();
+  const userEmail = String(emailActual_()).toLowerCase().trim();
+  const auth = checkUserAuthorization_(userEmail);
+  if (!auth.isAuthorized) return { success: false, message: "Tu sesión ha caducado o ya no tienes permisos." };
 
-  try {
-    lock.waitLock(15000);
-  } catch (e) {
-    return { success: false, message: "El sistema está ocupado. Por favor, intenta de nuevo." };
-  }
+  const res = cancelarReservaPorId_(reservaId, emailDueno => {
+    if (emailDueno !== userEmail) return "No tienes permiso para cancelar esta reserva.";
+    return null;
+  }, auth.isAdmin);
 
-  try {
-    const userEmail = emailActual_().toLowerCase();
-    const sheetReservas = getDB().getSheetByName(SHEETS.RESERVAS);
-    if (!sheetReservas) throw new Error("No se encuentra la hoja de Reservas.");
+  if (!res.success) return { success: false, message: res.message || res.error };
+  if (res.yaCancelada) return { success: true, message: "Esta reserva ya había sido cancelada.", canceledId: reservaId };
 
-    const headers = sheetReservas.getRange(1, 1, 1, sheetReservas.getLastColumn()).getValues()[0];
-    const COL_ID_INDEX = headers.indexOf("ID_Reserva");
-    const COL_ESTADO_INDEX = headers.indexOf("Estado");
-    const COL_EMAIL_INDEX = headers.indexOf("Email_Usuario");
-    const COL_RECURSO_ID_INDEX = headers.indexOf("ID_Recurso");
-    const COL_TRAMO_ID_INDEX = headers.indexOf("ID_Tramo");
-    const COL_FECHA_INDEX = headers.indexOf("Fecha");
+  sendCancelationEmail_(userEmail, auth.userName, res.details);
+  return { success: true, message: "Reserva cancelada con éxito.", canceledId: reservaId };
+}
 
-    if (COL_ID_INDEX === -1 || COL_ESTADO_INDEX === -1 || COL_EMAIL_INDEX === -1) {
-      throw new Error("La hoja de 'Reservas' está mal configurada.");
-    }
+/**
+ * Busca y cancela una reserva con el lock cogido (así un borrado de filas simultáneo no
+ * puede hacer que se cancele otra). El email lo envía quien llama, ya sin el lock.
+ * @param {function(string): (string|null)} comprobarPermiso - recibe el email del dueño; devuelve el error o null
+ * @param {boolean} exentoTope - true si no se aplica horas_cancelacion (administradores)
+ * @param {boolean} [soloConsulta] - true: hace todas las comprobaciones pero no cancela
+ */
+function cancelarReservaPorId_(reservaId, comprobarPermiso, exentoTope, soloConsulta) {
+  return conLockScript_(() => {
+    try {
+      const sheet = getDB().getSheetByName(SHEETS.RESERVAS);
+      if (!sheet) throw new Error("No se encuentra la hoja de Reservas.");
 
-    const idColumnRange = sheetReservas.getRange(2, COL_ID_INDEX + 1, sheetReservas.getLastRow() - 1);
-    const textFinder = idColumnRange.createTextFinder(reservaId).matchEntireCell(true);
-    const celdaEncontrada = textFinder.findNext();
-
-    if (!celdaEncontrada) {
-      throw new Error("No se ha encontrado la reserva.");
-    }
-
-    const filaEncontrada = celdaEncontrada.getRow();
-    const rowData = sheetReservas.getRange(filaEncontrada, 1, 1, headers.length).getValues()[0];
-    const emailEnReserva = rowData[COL_EMAIL_INDEX].toString().toLowerCase();
-    const estadoActual = rowData[COL_ESTADO_INDEX];
-
-    if (emailEnReserva !== userEmail) {
-      Logger.log(`Intento de cancelación ILEGÍTIMO: ${userEmail} intentó cancelar reserva de ${emailEnReserva}`);
-      throw new Error("No tienes permiso para cancelar esta reserva.");
-    }
-
-    if (estadoActual === "Cancelada") {
-      lock.releaseLock();
-      return { success: true, message: "Esta reserva ya había sido cancelada.", canceledId: reservaId };
-    }
-
-    // Tope de cancelación (horas_cancelacion); los admin quedan exentos
-    if (COL_FECHA_INDEX !== -1 && COL_TRAMO_ID_INDEX !== -1 && !checkUserAuthorization(userEmail).isAdmin) {
-      const bloqueo = motivoBloqueoCancelacion_(rowData[COL_FECHA_INDEX], rowData[COL_TRAMO_ID_INDEX]);
-      if (bloqueo) throw new Error(bloqueo);
-    }
-
-    sheetReservas.getRange(filaEncontrada, COL_ESTADO_INDEX + 1).setValue("Cancelada");
-
-    const authResult = checkUserAuthorization(userEmail);
-
-    const recursoId = rowData[COL_RECURSO_ID_INDEX];
-    const tramoId = rowData[COL_TRAMO_ID_INDEX];
-    const fecha = new Date(rowData[COL_FECHA_INDEX]);
-
-    // ✅ PASO 1B: Leer solo del caché (sin cargar getStaticData completo)
-    let recursoNombre = 'Recurso no disponible';
-    let tramoNombre = 'Horario no disponible';
-
-    const cache = CacheService.getScriptCache();
-    const cachedStatic = cache.get(CACHE_KEY_STATIC);
-
-    if (cachedStatic) {
-      try {
-        const staticData = JSON.parse(cachedStatic);
-
-        // Buscar recurso
-        const recurso = staticData.recursos.find(r =>
-          String(r.id_recurso).trim() === String(recursoId).trim()
-        );
-        if (recurso) {
-          recursoNombre = recurso.nombre;
-        }
-
-        // Buscar tramo
-        const tramo = staticData.tramos.find(t =>
-          String(t.id_tramo).trim() === String(tramoId).trim()
-        );
-        if (tramo) {
-          const nombreTramo = tramo.nombre_tramo || tramo.nombretramo || tramo.nombre || 'Tramo';
-          const horaInicio = tramo.hora_inicio || tramo.horainicio || '';
-          const horaFin = tramo.hora_fin || tramo.horafin || '';
-
-          if (horaInicio && horaFin) {
-            tramoNombre = `${nombreTramo} (${horaInicio} - ${horaFin})`;
-          } else {
-            tramoNombre = nombreTramo;
-          }
-        }
-      } catch (e) {
-        Logger.log(`Error parseando caché en cancelación: ${e.message}`);
+      const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0]
+        .map(h => String(h).trim().toLowerCase());
+      const col = n => headers.indexOf(n);
+      if (col('id_reserva') === -1 || col('estado') === -1 || col('email_usuario') === -1) {
+        throw new Error("La hoja de 'Reservas' está mal configurada.");
       }
+
+      const numFilas = sheet.getLastRow() - 1;
+      const celda = numFilas < 1 ? null : sheet.getRange(2, col('id_reserva') + 1, numFilas)
+        .createTextFinder(String(reservaId)).matchEntireCell(true).findNext();
+      if (!celda) throw new Error("No se ha encontrado la reserva.");
+
+      const fila = celda.getRow();
+      const row = sheet.getRange(fila, 1, 1, headers.length).getValues()[0];
+      const email = String(row[col('email_usuario')] || '').toLowerCase().trim();
+
+      const sinPermiso = comprobarPermiso(email);
+      if (sinPermiso) return { success: false, denegado: true, message: sinPermiso };
+
+      const details = describirReserva_(row[col('id_recurso')], row[col('id_tramo')], row[col('fecha')]);
+      if (String(row[col('estado')]).toLowerCase().trim() === 'cancelada') {
+        return { success: true, yaCancelada: true, email, details };
+      }
+
+      const bloqueo = exentoTope ? null : motivoBloqueoCancelacion_(row[col('fecha')], row[col('id_tramo')]);
+      if (bloqueo) return { success: false, message: bloqueo, details };
+
+      if (soloConsulta) return { success: true, pendienteConfirmar: true, email, details };
+
+      sheet.getRange(fila, col('estado') + 1).setValue("Cancelada");
+      return { success: true, email, details };
+    } catch (e) {
+      Logger.log('❌ Error en cancelarReservaPorId_: ' + e.message);
+      return { success: false, message: e.message };
     }
+  });
+}
 
-    const fechaFormateada = fecha.toLocaleDateString('es-ES', {
-      day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
-    });
-
-    const details = {
-      recursoNombre: recursoNombre,
-      fechaFormateada: fechaFormateada,
-      tramoNombre: tramoNombre
-    };
-
-    sendCancelationEmail_(userEmail, authResult.userName, details);
-
-    cache.remove(CACHE_KEYS.DISPONIBILIDAD + recursoId);
-
-    lock.releaseLock();
-    return { success: true, message: "Reserva cancelada con éxito.", canceledId: reservaId };
-
-  } catch (error) {
-    lock.releaseLock();
-    Logger.log(`Error en cancelarReservaCliente: ${error.message}`);
-    return { success: false, message: error.message };
+// Textos legibles de una reserva para emails y páginas de confirmación
+function describirReserva_(recursoId, tramoId, fecha) {
+  const datos = getDatosEstaticos_();
+  const recurso = datos.recursos.find(r => String(r.id_recurso).trim() === String(recursoId).trim());
+  const tramo = datos.tramos.find(t => String(t.id_tramo).trim() === String(tramoId).trim());
+  let tramoNombre = String(tramoId);
+  if (tramo) {
+    tramoNombre = (tramo.hora_inicio && tramo.hora_fin)
+      ? `${tramo.nombre_tramo} (${tramo.hora_inicio} - ${tramo.hora_fin})` : tramo.nombre_tramo;
   }
+  return {
+    recursoNombre: recurso ? recurso.nombre : String(recursoId), // p. ej. recurso en mantenimiento
+    fechaFormateada: new Date(fecha).toLocaleDateString('es-ES', {
+      day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
+    }),
+    tramoNombre: tramoNombre
+  };
 }
 
 /* ============================================
@@ -1396,133 +1318,74 @@ function firmarIdReserva_(idReserva) {
   return Utilities.base64EncodeWebSafe(firma).replace(/=+$/, '').substring(0, 24);
 }
 
-function handleEmailCancelation(reservaId, firma) {
-  const sheetReservas = getDB().getSheetByName(SHEETS.RESERVAS);
-  if (!sheetReservas) {
-    return HtmlService.createHtmlOutput(buildHtmlCancelPage("Error", "No se encuentra la hoja de Reservas."));
-  }
-
-  const headers = sheetReservas.getRange(1, 1, 1, sheetReservas.getLastColumn()).getValues()[0];
-  const COL_ID_INDEX = headers.indexOf("ID_Reserva");
-  const COL_ESTADO_INDEX = headers.indexOf("Estado");
-  const COL_EMAIL_INDEX = headers.indexOf("Email_Usuario");
-  const COL_RECURSO_ID_INDEX = headers.indexOf("ID_Recurso");
-  const COL_TRAMO_ID_INDEX = headers.indexOf("ID_Tramo");
-  const COL_FECHA_INDEX = headers.indexOf("Fecha");
-
-  if (COL_ID_INDEX === -1 || COL_ESTADO_INDEX === -1 || COL_EMAIL_INDEX === -1) {
-    return HtmlService.createHtmlOutput(buildHtmlCancelPage("Error", "La hoja de 'Reservas' está mal configurada."));
-  }
-
-  const idColumnRange = sheetReservas.getRange(2, COL_ID_INDEX + 1, sheetReservas.getLastRow() - 1);
-  const textFinder = idColumnRange.createTextFinder(reservaId).matchEntireCell(true);
-  const celdaEncontrada = textFinder.findNext();
-
-  if (!celdaEncontrada) {
-    return HtmlService.createHtmlOutput(buildHtmlCancelPage("Error", "No se ha encontrado la reserva."));
-  }
-
-  const filaEncontrada = celdaEncontrada.getRow();
-  const rowData = sheetReservas.getRange(filaEncontrada, 1, 1, headers.length).getValues()[0];
-  const estadoActual = rowData[COL_ESTADO_INDEX];
-
-  // 🛡️ Autorización: enlace firmado (emails nuevos) o bien el propio dueño / un admin (emails antiguos)
+function cancelarDesdeEnlace_(reservaId, firma, soloConsulta) {
+  // 🛡️ Enlace firmado (emails nuevos) o bien el propio dueño / un admin (emails antiguos)
   const firmaValida = firma && firma === firmarIdReserva_(reservaId);
-  if (!firmaValida) {
-    const emailActual = String(emailActual_() || '').toLowerCase().trim();
-    const emailDueno = String(rowData[COL_EMAIL_INDEX] || '').toLowerCase().trim();
-    const esDueno = emailActual && emailActual === emailDueno;
-    if (!esDueno && !(emailActual && checkUserAuthorization(emailActual).isAdmin)) {
-      return HtmlService.createHtmlOutput(buildHtmlCancelPage("Acceso denegado", "Solo quien hizo la reserva o un administrador puede cancelarla. Hazlo desde la aplicación."));
-    }
+  const emailClic = String(emailActual_() || '').toLowerCase().trim();
+  const esAdmin = !!emailClic && checkUserAuthorization_(emailClic).isAdmin;
+
+  return cancelarReservaPorId_(reservaId, emailDueno =>
+    (firmaValida || esAdmin || (emailClic && emailClic === emailDueno)) ? null
+      : "Solo quien hizo la reserva o un administrador puede cancelarla. Hazlo desde la aplicación.",
+    esAdmin, soloConsulta);
+}
+
+// Abrir el enlace solo muestra la reserva y un botón: los antivirus de correo visitan los enlaces
+function handleEmailCancelation(reservaId, firma) {
+  const res = cancelarDesdeEnlace_(reservaId, firma, true);
+
+  let pagina;
+  if (!res.success) {
+    const titulo = res.denegado ? "Acceso denegado" : (res.details ? "No se puede cancelar" : "Error");
+    pagina = buildHtmlCancelPage(titulo, escHtml_(res.message || res.error), res.details, '⚠️');
+  } else if (res.yaCancelada) {
+    pagina = buildHtmlCancelPage("Aviso", "Esta reserva ya había sido cancelada.", res.details, 'ℹ️');
+  } else {
+    pagina = paginaConfirmar_({
+      titulo: "¿Cancelar esta reserva?", texto: "Pulsa el botón para confirmar la cancelación.", boton: "Sí, cancelar la reserva",
+      color: '#dc2626', hecho: "Reserva Cancelada", funcion: 'confirmarCancelacionEmail', args: [reservaId, firma], details: res.details
+    });
   }
+  return HtmlService.createHtmlOutput(pagina);
+}
 
-  // ✅ OBTENER DATOS
-  const recursoId = rowData[COL_RECURSO_ID_INDEX];
-  const tramoId = rowData[COL_TRAMO_ID_INDEX];
-  const fecha = new Date(rowData[COL_FECHA_INDEX]);
-
-  // ✅ PASO 1B: Leer solo del caché (sin cargar getStaticData completo)
-  let recursoNombre = 'Recurso no disponible';
-  let tramoNombre = 'Horario no disponible';
-
-  const cache = CacheService.getScriptCache();
-  const cachedStatic = cache.get(CACHE_KEY_STATIC);
-
-  if (cachedStatic) {
-    try {
-      const staticData = JSON.parse(cachedStatic);
-
-      // Buscar recurso
-      const recurso = staticData.recursos.find(r =>
-        String(r.id_recurso).trim() === String(recursoId).trim()
-      );
-      if (recurso) {
-        recursoNombre = recurso.nombre;
-      }
-
-      // Buscar tramo
-      const tramo = staticData.tramos.find(t =>
-        String(t.id_tramo).trim() === String(tramoId).trim()
-      );
-      if (tramo) {
-        const nombreTramo = tramo.nombre_tramo || tramo.nombretramo || tramo.nombre || 'Tramo';
-        const horaInicio = tramo.hora_inicio || tramo.horainicio || '';
-        const horaFin = tramo.hora_fin || tramo.horafin || '';
-
-        if (horaInicio && horaFin) {
-          tramoNombre = `${nombreTramo} (${horaInicio} - ${horaFin})`;
-        } else {
-          tramoNombre = nombreTramo;
+// Página con un botón que ejecuta la acción. Abrir el enlace del email nunca actúa por sí solo.
+// "funcion" devuelve { success, message }; repite todas las comprobaciones
+function paginaConfirmar_(o) {
+  const js = v => JSON.stringify(String(v || '')).replace(/</g, '\\u003c');
+  return buildHtmlCancelPage(o.titulo, `
+    <span id="texto">${escHtml_(o.texto)}</span><br><br>
+    <button id="btn" onclick="confirmar()" style="padding:12px 24px;border:0;border-radius:10px;background:${o.color};color:#fff;font-size:1rem;font-weight:600;cursor:pointer">${escHtml_(o.boton)}</button>
+    <script>
+      function confirmar() {
+        var btn = document.getElementById('btn'), texto = document.getElementById('texto');
+        btn.disabled = true;
+        btn.textContent = 'Un momento...';
+        function fallo(m) {
+          texto.textContent = m || 'No se ha podido completar. Inténtalo de nuevo.';
+          btn.disabled = false;
+          btn.textContent = 'Reintentar';
         }
+        google.script.run
+          .withSuccessHandler(function (r) {
+            if (!r || !r.success) { fallo(r && r.message); return; }
+            btn.remove();
+            document.querySelector('.emoji').textContent = '✅';
+            document.querySelector('h1').textContent = ${js(o.hecho)};
+            texto.textContent = r.message || '';
+          })
+          .withFailureHandler(function (e) { fallo(e && e.message); })
+          .${o.funcion}(${o.args.map(js).join(', ')});
       }
-    } catch (e) {
-      Logger.log(`Error parseando caché en cancelación por email: ${e.message}`);
-      // Valores por defecto ya asignados arriba
-    }
-  }
+    </script>`, o.details, '❓');
+}
 
-  const fechaFormateada = fecha.toLocaleDateString('es-ES', {
-    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
-  });
-
-  const details = {
-    recursoNombre: recursoNombre,
-    fechaFormateada: fechaFormateada,
-    tramoNombre: tramoNombre
-  };
-
-  // ✅ SI YA ESTABA CANCELADA
-  if (estadoActual === "Cancelada") {
-    return HtmlService.createHtmlOutput(
-      buildHtmlCancelPage("Aviso", "Esta reserva ya había sido cancelada.", details)
-    );
-  }
-
-  // Tope de cancelación (horas_cancelacion); exentos solo si quien pulsa es admin identificado
-  if (COL_FECHA_INDEX !== -1 && COL_TRAMO_ID_INDEX !== -1) {
-    const emailClic = String(emailActual_() || '').trim();
-    if (!(emailClic && checkUserAuthorization(emailClic).isAdmin)) {
-      const bloqueo = motivoBloqueoCancelacion_(rowData[COL_FECHA_INDEX], rowData[COL_TRAMO_ID_INDEX]);
-      if (bloqueo) {
-        return HtmlService.createHtmlOutput(buildHtmlCancelPage("No se puede cancelar", bloqueo, details));
-      }
-    }
-  }
-
-  // ✅ CANCELAR LA RESERVA
-  sheetReservas.getRange(filaEncontrada, COL_ESTADO_INDEX + 1).setValue("Cancelada");
-
-  const email = rowData[COL_EMAIL_INDEX];
-  const authResult = checkUserAuthorization(email);
-  sendCancelationEmail_(email, authResult.userName, details);
-
-  // ✅ Reutilizar la variable cache que ya existe arriba
-  cache.remove(CACHE_KEYS.DISPONIBILIDAD + recursoId);
-
-  return HtmlService.createHtmlOutput(
-    buildHtmlCancelPage("Reserva Cancelada", "Tu reserva ha sido cancelada con éxito.", details)
-  );
+// La llama el botón de la página anterior. Repite todas las comprobaciones
+function confirmarCancelacionEmail(reservaId, firma) {
+  const res = cancelarDesdeEnlace_(reservaId, firma, false);
+  if (!res.success) return { success: false, message: res.message || res.error };
+  if (!res.yaCancelada) sendCancelationEmail_(res.email, checkUserAuthorization_(res.email).userName, res.details);
+  return { success: true, message: 'Tu reserva ha sido cancelada con éxito.' };
 }
 
 /* ============================================
@@ -1532,7 +1395,7 @@ function handleEmailCancelation(reservaId, firma) {
 function sendCancelationEmail_(email, userName, details) {
   const asunto = `Cancelación Confirmada: ${details.recursoNombre} - ${details.fechaFormateada}`;
   const cuerpoHtml = `
-    <p>¡Hola ${userName || ''}!</p>
+    <p>¡Hola ${escHtml_(userName)}!</p>
     <p>Tu reserva ha sido <b>cancelada</b> con éxito.</p>
     <hr>
     <p>Detalles de la reserva cancelada:</p>
@@ -1557,14 +1420,14 @@ function sendCancelationEmail_(email, userName, details) {
   }
 }
 
-function buildHtmlCancelPage(titulo, mensaje, details) {
+function buildHtmlCancelPage(titulo, mensaje, details, icono) {
   let detailsHtml = '';
   if (details) {
     detailsHtml = `
       <hr style="margin: 20px 0; border: none; border-top: 1px solid #e5e7eb;">
       <ul style="text-align: left; list-style: none; padding-left: 0; margin: 0;">
         <li style="margin-bottom: 8px;"><strong>Recurso:</strong> ${escHtml_(details.recursoNombre)}</li>
-        <li style="margin-bottom: 8px;"><strong>Fecha:</strong> ${details.fechaFormateada}</li>
+        <li style="margin-bottom: 8px;"><strong>Fecha:</strong> ${escHtml_(details.fechaFormateada)}</li>
         <li style="margin-bottom: 8px;"><strong>Tramo:</strong> ${escHtml_(details.tramoNombre)}</li>
       </ul>
       <hr style="margin: 20px 0; border: none; border-top: 1px solid #e5e7eb;">
@@ -1680,7 +1543,7 @@ function buildHtmlCancelPage(titulo, mensaje, details) {
     </head>
     <body>
       <div class="container">
-        <span class="emoji">✅</span>
+        <span class="emoji">${icono || '✅'}</span>
         <h1>${titulo}</h1>
         <p>${mensaje}</p>
         ${detailsHtml}
@@ -1700,7 +1563,8 @@ function handleAprobarRecurrenteDesdeEmail(idSolicitud, firma) {
     if (!isUserAdmin()) {
       return HtmlService.createHtmlOutput(buildHtmlCancelPage(
         "Acceso denegado",
-        "Solo un administrador puede aprobar solicitudes."
+        "Solo un administrador puede aprobar solicitudes.",
+        null, '⚠️'
       ));
     }
 
@@ -1708,12 +1572,10 @@ function handleAprobarRecurrenteDesdeEmail(idSolicitud, firma) {
     const sheet = getOrCreateSheetSolicitudesRecurrentes();
     const data = sheet.getDataRange().getValues();
 
-    let filaEncontrada = -1;
     let solicitud = null;
 
     for (let i = 1; i < data.length; i++) {
       if (String(data[i][0]).trim() === String(idSolicitud).trim()) {
-        filaEncontrada = i + 1;
         solicitud = {
           id: data[i][0],
           recurso: data[i][2],
@@ -1730,7 +1592,8 @@ function handleAprobarRecurrenteDesdeEmail(idSolicitud, firma) {
     if (!solicitud) {
       return HtmlService.createHtmlOutput(buildHtmlCancelPage(
         "Solicitud no encontrada",
-        "No se ha encontrado la solicitud de reserva recurrente."
+        "No se ha encontrado la solicitud de reserva recurrente.",
+        null, '⚠️'
       ));
     }
 
@@ -1738,39 +1601,40 @@ function handleAprobarRecurrenteDesdeEmail(idSolicitud, firma) {
     if (solicitud.estado && solicitud.estado.toLowerCase() !== 'pendiente') {
       return HtmlService.createHtmlOutput(buildHtmlCancelPage(
         "Solicitud ya procesada",
-        `Esta solicitud ya fue ${solicitud.estado.toLowerCase()}.`
+        `Esta solicitud ya fue ${solicitud.estado.toLowerCase()}.`,
+        null, '⚠️'
       ));
     }
 
-    // Aprobar la solicitud
-    const resultado = aprobarSolicitudRecurrente(idSolicitud, 'Aprobada desde email');
-
-    if (resultado && resultado.success) {
-      return HtmlService.createHtmlOutput(buildHtmlCancelPage(
-        "Solicitud Aprobada",
-        `La solicitud de reserva recurrente de <strong>${escHtml_(solicitud.usuario)}</strong> para <strong>${escHtml_(solicitud.recurso)}</strong> ha sido aprobada correctamente.`,
-        {
-          recursoNombre: solicitud.recurso,
-          fechaFormateada: `${solicitud.dias}`,
-          tramoNombre: solicitud.tramo
-        }
-      ));
-    } else {
-      return HtmlService.createHtmlOutput(buildHtmlCancelPage(
-        "Error al aprobar",
-        resultado?.error || "Ha ocurrido un error al aprobar la solicitud."
-      ));
-    }
+    return HtmlService.createHtmlOutput(paginaConfirmar_({
+      titulo: "¿Aprobar esta solicitud?",
+      texto: `Reserva recurrente de ${solicitud.usuario}. Se crearán las reservas y se le avisará por email.`,
+      boton: "Aprobar solicitud", color: '#059669', hecho: "Solicitud Aprobada",
+      funcion: 'confirmarAprobacionRecurrente', args: [idSolicitud, firma],
+      details: {
+        recursoNombre: solicitud.recurso,
+        fechaFormateada: diasLegibles_(solicitud.dias),
+        tramoNombre: tramosLegibles_(solicitud.dias, solicitud.tramo)
+      }
+    }));
 
   } catch (error) {
     Logger.log('❌ Error en handleAprobarRecurrenteDesdeEmail: ' + error.message);
     return HtmlService.createHtmlOutput(buildHtmlCancelPage(
       "Error",
-      "Ha ocurrido un error al procesar la aprobación: " + error.message
+      "Ha ocurrido un error al procesar la aprobación: " + error.message,
+        null, '⚠️'
     ));
   }
 }
 
+
+// Botón de la página anterior
+function confirmarAprobacionRecurrente(idSolicitud, firma) {
+  if (firma && firma === firmarTexto_('rec|' + idSolicitud)) ADMIN_POR_ENLACE_FIRMADO_ = true;
+  const res = aprobarSolicitudRecurrente(idSolicitud, 'Aprobada desde email'); // comprueba que sea administrador
+  return { success: res.success, message: res.success ? res.message : res.error };
+}
 
 /* ============================================
    NUEVAS FUNCIONES DE ALTA DE USUARIO 🚀
@@ -1778,8 +1642,7 @@ function handleAprobarRecurrenteDesdeEmail(idSolicitud, firma) {
 
 
 // 1. EL USUARIO ENVÍA LA SOLICITUD (CORREGIDO)
-function procesarSolicitudRegistro(nombreSolicitante, emailManual) {
-  // Intentamos obtenerlo de la sesión, si falla, usamos el que escribió el usuario
+function procesarSolicitudRegistro(nombreSolicitante) {
   // Solo se admite el email de la sesión: un email tecleado no se puede verificar
   // y, tras aprobarlo, el usuario seguiría sin poder entrar (bucle de registro).
   const emailFinal = emailActual_();
@@ -1833,31 +1696,40 @@ function procesarSolicitudRegistro(nombreSolicitante, emailManual) {
 
 // 2. EL ADMIN APRUEBA (CON LIMPIEZA DE CACHÉ Y EMAIL 📧✨)
 function handleAdminApproval(emailNuevo, nombreNuevo, firma) {
-  // 1. SEGURIDAD: enlace firmado por el servidor (email al admin) o bien quien hace clic es Admin
-  const firmaValida = firma && firma === firmarTexto_('aprobar|' + String(emailNuevo).toLowerCase() + '|' + nombreNuevo);
-  const auth = checkUserAuthorization(emailActual_());
-
-  if (!firmaValida && !auth.isAdmin) {
-    return HtmlService.createHtmlOutput("<h1>⛔ Acceso Denegado</h1><p>Solo un administrador puede aprobar solicitudes.</p>");
+  if (!puedeAprobarAlta_(emailNuevo, nombreNuevo, firma)) {
+    return HtmlService.createHtmlOutput(buildHtmlCancelPage("Acceso denegado", "Solo un administrador puede aprobar solicitudes.", null, '⚠️'));
   }
+  return HtmlService.createHtmlOutput(paginaConfirmar_({
+    titulo: "¿Dar acceso a este usuario?", texto: `${nombreNuevo} (${emailNuevo})`, boton: "Aprobar y registrar",
+    color: '#059669', hecho: "Usuario Registrado", funcion: 'confirmarAltaUsuario', args: [emailNuevo, nombreNuevo, firma]
+  }));
+}
 
-  const ss = getDB();
-  const sheet = ss.getSheetByName(SHEETS.USUARIOS);
-  const data = sheet.getDataRange().getValues();
+// Enlace firmado por el servidor (email al admin) o bien quien hace clic es administrador
+function puedeAprobarAlta_(email, nombre, firma) {
+  const firmaValida = firma && firma === firmarTexto_('aprobar|' + String(email).toLowerCase() + '|' + nombre);
+  return !!firmaValida || checkUserAuthorization_(emailActual_()).isAdmin === true;
+}
 
-  // Comprobamos si ya existe para no duplicar
-  const existe = data.slice(1).some(row => String(row[1]).toLowerCase() === emailNuevo.toLowerCase());
+// Botón de la página anterior
+function confirmarAltaUsuario(emailNuevo, nombreNuevo, firma) {
+  if (!puedeAprobarAlta_(emailNuevo, nombreNuevo, firma)) return { success: false, message: "Solo un administrador puede aprobar solicitudes." };
 
-  if (!existe) {
-    // A. GUARDAR EN EXCEL
-    // Nombre, Email, Activo (TRUE), Admin (FALSE)
-    sheet.appendRow([nombreNuevo, emailNuevo, true, false, '']); // ✅ 5 columnas
+  // Con lock: dos clics en el enlace (o un guardado de usuarios a la vez) no duplican ni pisan la fila
+  const alta = conLockScript_(() => {
+    const sheet = getDB().getSheetByName(SHEETS.USUARIOS);
+    const data = sheet.getDataRange().getValues();
+    if (data.slice(1).some(row => String(row[1]).toLowerCase().trim() === emailNuevo.toLowerCase().trim())) {
+      return { success: true, existia: true };
+    }
+    // Nombre, Email, Activo (TRUE), Admin (FALSE), Especialidad
+    sheet.appendRow([textoSeguro_(nombreNuevo), emailNuevo, true, false, '']);
+    purgarCache();
+    return { success: true };
+  });
+  if (!alta.success) return { success: false, message: alta.error };
 
-    // B. PURGAR CACHÉ (¡ESTO SOLUCIONA TU ESPERA!) 🧹
-    // Obligamos al sistema a volver a leer el Excel en la próxima carga
-    const cache = CacheService.getScriptCache();
-    cache.remove(CACHE_KEY_STATIC);
-
+  if (!alta.existia) {
     // C. ENVIAR CORREO DE BIENVENIDA 📧
     try {
       const asunto = "🎉 ¡Acceso Concedido! - Sistema de Reservas";
@@ -1890,28 +1762,10 @@ function handleAdminApproval(emailNuevo, nombreNuevo, firma) {
     }
   }
 
-  // D. PANTALLA DE ÉXITO PARA EL ADMIN
-  return HtmlService.createHtmlOutput(`
-    <!DOCTYPE html>
-    <html>
-      <body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background-color: #f0fdf4;">
-        <div style="text-align: center; padding: 40px; background: white; border-radius: 15px; box-shadow: 0 10px 25px rgba(0,0,0,0.1);">
-          <div style="font-size: 60px; margin-bottom: 20px;">✅</div>
-          <h1 style="color: #166534; margin: 0;">Usuario Registrado</h1>
-          <p style="color: #4b5563; margin-top: 10px;">
-            Se ha dado de alta a <b>${escHtml_(nombreNuevo)}</b><br>
-            <span style="font-size: 0.9em; color: #6b7280;">(${escHtml_(emailNuevo)})</span>
-          </p>
-          <p style="margin-top: 20px; color: #059669; font-weight: bold;">
-            📧 Se le ha enviado un correo de aviso.
-          </p>
-          <button onclick="window.close()" style="margin-top: 20px; padding: 10px 25px; background: #166534; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 16px;">
-            Cerrar Ventana
-          </button>
-        </div>
-      </body>
-    </html>
-  `);
+  return {
+    success: true,
+    message: `${nombreNuevo} (${emailNuevo}) ` + (alta.existia ? 'ya estaba dado de alta.' : 'ya tiene acceso. Se le ha enviado un correo de aviso.')
+  };
 }
 
 // Helper para buscar emails de admins
@@ -1922,7 +1776,7 @@ function getAdminsEmails_() {
     const data = sheet.getDataRange().getValues();
     // Asumimos Col B=Email, Col D=Admin
     // Filtramos filas donde Col D es true/si/yes
-    // Mismos valores que acepta checkUserAuthorization (TRUE, Sí, yes, admin)
+    // Mismos valores que acepta checkUserAuthorization_ (TRUE, Sí, yes, admin)
     const admins = data.filter((row, i) => i > 0 && row[1] &&
         (esValorVerdadero_(row[3]) || String(row[3]).toLowerCase().trim() === 'admin'))
       .map(row => row[1]);
@@ -1938,7 +1792,12 @@ function getAdminsEmails_() {
  * Obtiene toda la configuración del sistema
  * @returns {Object} Objeto con todas las configuraciones
  */
-function getConfiguracion() {
+function getConfiguracion_() {
+  if (!MEMO_.config) MEMO_.config = leerConfiguracion_();
+  return MEMO_.config;
+}
+
+function leerConfiguracion_() {
   const cache = CacheService.getScriptCache();
   const cached = cache.get(CACHE_KEYS.CONFIGURACION);
   
@@ -1948,6 +1807,7 @@ function getConfiguracion() {
   }
   
   Logger.log("🔄 Cargando configuración desde Excel...");
+  const version = versionCache_();
   const sheet = getDB().getSheetByName(SHEETS.CONFIG);
   
   if (!sheet) {
@@ -1969,12 +1829,7 @@ function getConfiguracion() {
   }
   
   // Cachear por 5 minutos
-  try {
-    cache.put(CACHE_KEYS.CONFIGURACION, JSON.stringify(config), 300);
-    Logger.log(`💾 Configuración cacheada: ${Object.keys(config).length} parámetros`);
-  } catch (e) {
-    Logger.log("⚠️ Error guardando caché de configuración: " + e.message);
-  }
+  guardarEnCache_(CACHE_KEYS.CONFIGURACION, config, 300, version);
   
   return config;
 }
@@ -1999,9 +1854,9 @@ function parsearValorConfig_(valor) {
  * @param {*} valorPorDefecto - Valor por defecto si no se encuentra
  * @returns {*} El valor configurado o el valor por defecto
  */
-function getConfigValue(clave, valorPorDefecto = null) {
-  const config = getConfiguracion();
-  return config[clave] !== undefined ? config[clave] : valorPorDefecto;
+function getConfigValue_(clave, valorPorDefecto = null) {
+  const config = getConfiguracion_();
+  return config[clave] !== undefined && config[clave] !== '' ? config[clave] : valorPorDefecto;
 }
 
 /* ============================================
@@ -2013,7 +1868,7 @@ function getConfigValue(clave, valorPorDefecto = null) {
  * @throws {Error} Si el sistema está en mantenimiento
  */
 function validarModoMantenimiento() {
-  const modoMantenimiento = getConfigValue('modo_mantenimiento', false);
+  const modoMantenimiento = getConfigValue_('modo_mantenimiento', false);
   
   if (modoMantenimiento === true) {
     throw new Error("El sistema está en mantenimiento. Inténtalo más tarde.");
@@ -2029,7 +1884,7 @@ function validarModoMantenimiento() {
  * @throws {Error} Si la fecha excede el límite configurado
  */
 function validarDiasVista(fechaISO) {
-  const diasMaximo = getConfigValue('dias_vista_maximo', 5);
+  const diasMaximo = getConfigValue_('dias_vista_maximo', 5);
   
   const hoy = new Date();
   hoy.setHours(0, 0, 0, 0);
@@ -2038,7 +1893,7 @@ function validarDiasVista(fechaISO) {
   fechaReserva.setHours(0, 0, 0, 0);
   
   const diferenciaMs = fechaReserva - hoy;
-  const diasDiferencia = Math.floor(diferenciaMs / (1000 * 60 * 60 * 24));
+  const diasDiferencia = Math.round(diferenciaMs / (1000 * 60 * 60 * 24));
   
   if (diasDiferencia > diasMaximo) {
     throw new Error(`No puedes reservar con más de ${diasMaximo} días de antelación.`);
@@ -2055,7 +1910,7 @@ function validarDiasVista(fechaISO) {
  * @throws {Error} Si no hay suficiente antelación
  */
 function validarAntelacionMinima(fechaISO, tramoId) {
-  const minutosMinimos = getConfigValue('minutos_antelacion', 30);
+  const minutosMinimos = getConfigValue_('minutos_antelacion', 30);
   
   // Obtener el tramo para conocer su hora de inicio
   const staticData = getDatosEstaticos_();
@@ -2103,8 +1958,7 @@ function validarAntelacionMinima(fechaISO, tramoId) {
  * Los administradores quedan exentos (se comprueba fuera).
  */
 function motivoBloqueoCancelacion_(fechaValor, tramoId) {
-  const horas = parseFloat(getConfigValue('horas_cancelacion', 0)) || 0;
-  if (horas <= 0) return null;
+  const horas = Math.max(0, parseFloat(getConfigValue_('horas_cancelacion', 0)) || 0);
 
   const tramo = getDatosEstaticos_().tramos.find(t => String(t.id_tramo).trim() === String(tramoId).trim());
   if (!tramo || !tramo.hora_inicio) return null;
@@ -2118,6 +1972,7 @@ function motivoBloqueoCancelacion_(fechaValor, tramoId) {
   const hhmm = ('0' + h).slice(-2) + ':' + ('0' + (m || 0)).slice(-2);
   const inicio = Utilities.parseDate(fechaISO + ' ' + hhmm, tz, 'yyyy-MM-dd HH:mm');
 
+  if (inicio.getTime() < Date.now()) return 'Esta reserva ya ha comenzado o ha pasado: no se puede cancelar.';
   if (inicio.getTime() - Date.now() < horas * 3600 * 1000) {
     return `Solo se puede cancelar con al menos ${horas} ${horas === 1 ? 'hora' : 'horas'} de antelación. Si necesitas anularla, contacta con un administrador.`;
   }
@@ -2130,7 +1985,7 @@ function motivoBloqueoCancelacion_(fechaValor, tramoId) {
  * @throws {Error} Si el usuario excede el límite de reservas
  */
 function validarLimiteReservas(email, reservasActivasPrevias, nuevas) {
-  const limiteReservas = getConfigValue('limite_reservas', 3);
+  const limiteReservas = getConfigValue_('limite_reservas', 3);
 
   const reservasActivas = reservasActivasPrevias || getActiveReservations_();
   const emailNorm = String(email).toLowerCase().trim();
@@ -2155,7 +2010,7 @@ function validarLimiteReservas(email, reservasActivasPrevias, nuevas) {
    ============================================ */
 function getAppConfig() {
   // Usa la configuración cacheada (antes se leía la hoja Config en cada carga de página)
-  const cfg = getConfiguracion();
+  const cfg = getConfiguracion_();
   return {
     appName: cfg.nombre_centro ? String(cfg.nombre_centro) : "Sistema de Reservas",
     logoUrl: cfg.url_logo ? convertirUrlLogoParaMostrar(String(cfg.url_logo)) : ""
@@ -2175,37 +2030,11 @@ function include(filename) {
    ============================================ */
 
 function purgarCache() {
-  const cache = CacheService.getScriptCache();
-  // 1. Borrar la clave principal (La importante)
-  cache.remove(CACHE_KEY_STATIC);
-
-  // 2. (Opcional) Limpieza profunda de versiones antiguas por si acaso
-  // Esto ayuda si cambiaste de versión y quedaron residuos
-  cache.removeAll([
-    'STATIC_DATA_V5',
-    'STATIC_DATA_V4',
-    'STATIC_DATA_V3',
-    CACHE_KEYS.CONFIGURACION
-  ]);
-
-  console.log("✅ Caché purgada correctamente. La próxima carga será desde Excel.");
-
-  // Disponibilidad por recurso: basta con los IDs (columna A de Recursos, incluidos los inactivos).
-  // Antes se regeneraban todos los datos estáticos solo para obtener esta lista.
-  try {
-    const sheetRec = getDB().getSheetByName(SHEETS.RECURSOS);
-    if (sheetRec && sheetRec.getLastRow() > 1) {
-      const claves = [];
-      sheetRec.getRange(2, 1, sheetRec.getLastRow() - 1, 1).getValues().forEach(r => {
-        const raw = String(r[0]);
-        if (!raw.trim()) return;
-        claves.push(CACHE_KEYS.DISPONIBILIDAD + raw, CACHE_KEYS.DISPONIBILIDAD + raw.trim());
-      });
-      if (claves.length) cache.removeAll(claves);
-    }
-  } catch (e) {
-    Logger.log('⚠️ No se pudo purgar la caché de disponibilidad: ' + e.message);
-  }
+  // Los cambios pendientes deben estar en la hoja antes de reconstruir la caché
+  SpreadsheetApp.flush();
+  MEMO_ = { auth: {}, estaticos: null, config: null };
+  CacheService.getScriptCache().put('VERSION_CACHE', Utilities.getUuid(), 21600);
+  CacheService.getScriptCache().removeAll([CACHE_KEY_STATIC, CACHE_KEYS.CONFIGURACION, CACHE_KEYS.DISPONIBILIDAD]);
 
   // Reconstruir ya la caché estática: así la paga quien guarda, no el siguiente usuario que abre la app
   try {
@@ -2214,7 +2043,6 @@ function purgarCache() {
     Logger.log('⚠️ No se pudo regenerar la caché estática: ' + e.message);
   }
 
-  Logger.log('Cachés de disponibilidad purgadas.');
 }
 
 /* ============================================

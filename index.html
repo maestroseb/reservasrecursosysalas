@@ -8,7 +8,7 @@
   <title>Sistema de Reservas</title>
 
   <!-- Iconify CDN -->
-  <script defer src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
+  <script async src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
 
   <!-- Tailwind CSS precompilado (antes se compilaba en el navegador con tailwind.js) -->
   <?!= include('tailwind-css'); ?>
@@ -506,17 +506,6 @@
       </div>
 
       <div class="p-4 sm:p-5 overflow-y-auto custom-scrollbar bg-gray-50/50 flex-1">
-
-        <div id="myReservationsSpinner" class="hidden flex flex-col items-center justify-center py-12">
-          <iconify-icon icon="mdi:loading" class="text-4xl text-blue-500 animate-spin mb-3"></iconify-icon>
-          <p class="text-sm font-medium text-gray-400">Consultando agenda...</p>
-        </div>
-
-        <div id="myReservationsError"
-          class="hidden p-4 bg-red-50 border border-red-100 text-red-600 rounded-xl text-sm font-medium flex items-center gap-2 mb-4">
-          <iconify-icon icon="mdi:alert-circle" class="text-lg shrink-0"></iconify-icon>
-          <span id="myReservationsErrorText">Error desconocido</span>
-        </div>
 
         <div id="myReservationsEmpty" class="hidden flex flex-col items-center justify-center py-10 text-center">
           <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mb-3">
@@ -1091,7 +1080,9 @@
       const btnIrAdmin = document.getElementById('btnIrAdmin');
       const btnVolver = document.getElementById('btnVolverApp');
 
-      // Mostrar Panel
+      // Ocultar las vistas de la app y mostrar el panel
+      anularCambioDeVista();
+      document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
       if (adminPanel) {
          adminPanel.classList.remove('hidden');
          adminPanel.classList.add('active'); 
@@ -1101,11 +1092,6 @@
       if(btnIrAdmin) btnIrAdmin.classList.add('hidden');
       if(btnVolver) btnVolver.classList.remove('hidden');
 
-      // Abrir pestaña Reservas por defecto si no hay ninguna activa
-      const tabReservasBtn = document.querySelector('.admin-tab-btn[data-tab="reservas"]');
-      if(tabReservasBtn && !document.querySelector('.admin-tab-btn.active')) {
-          tabReservasBtn.click();
-      }
   };
 
   // ✅ NUEVA: FUNCIÓN PARA CERRAR LA INTERFAZ ADMIN
@@ -1127,18 +1113,26 @@
     console.log('🔒 Panel Admin cerrado');
   };
 
-  // 3. EVENTO PRINCIPAL: DOMContentLoaded
-  document.addEventListener('DOMContentLoaded', function() {
+  window.DATOS_INICIALES = <?!= datosInicialesJs ?>;
+
+  // 3. ARRANQUE: se llama al final de la página, sin esperar a los scripts externos (iconos)
+  function iniciarApp() {
     
     // --- A. INICIALIZACIÓN DE LA APP (Cargar tarjetas, etc.) ---
     if (typeof initializeVariables === 'function') initializeVariables();
     if (typeof setupEventListeners === 'function') setupEventListeners();
-    if (typeof showLoading === 'function') showLoading();
-    
-    google.script.run
-      .withSuccessHandler(onInitialDataSuccess)
-      .withFailureHandler(onFailure)
-      .getStaticData();
+
+    if (window.DATOS_INICIALES) {
+      // Los datos ya vienen dentro de la página
+      onInitialDataSuccess(window.DATOS_INICIALES);
+      window.DATOS_INICIALES = null;
+    } else {
+      showLoading();
+      google.script.run
+        .withSuccessHandler(onInitialDataSuccess)
+        .withFailureHandler(onFailure)
+        .getStaticData();
+    }
 
     // ✅ AÑADIDO: Cargar incidencias en segundo plano (para badge del header)
     google.script.run
@@ -1164,9 +1158,6 @@
     const containerAdmin = document.getElementById('adminButtonsContainer');
     const btnIrAdmin = document.getElementById('btnIrAdmin');
     const btnVolver = document.getElementById('btnVolverApp');
-    const adminPanel = document.getElementById('tab-admin');
-    
-    const step1App = document.getElementById('step1') || document.getElementById('step1_Recursos');
 
     // 1. MOSTRAR BOTÓN ADMIN SI ES ADMIN
     if (window.IS_ADMIN && containerAdmin) {
@@ -1177,9 +1168,6 @@
     if (btnIrAdmin) {
       btnIrAdmin.addEventListener('click', function() {
         console.log("🔧 Usuario solicita entrar a Admin...");
-
-        // Ocultar vistas de la App
-        document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
 
         if (typeof adminDataReady !== 'undefined' && adminDataReady) {
             console.log("⚡ Datos listos. Abriendo instantáneamente.");
@@ -1223,7 +1211,6 @@
           globalState.recursoActual = null;
           globalState.fechaActual = null;
           globalState.tramoActual = null;
-          globalState.disponibilidad = [];
         }
         
         // 5. Cambiar botones del Header
@@ -1235,36 +1222,9 @@
           hideMessages();
         }
 
-        // 7. Recargar datos por si hubo cambios en admin
-        if (typeof adminHaCambiadoDatos !== 'undefined' && adminHaCambiadoDatos === true) {
-          console.log('📊 Detectados cambios guardados, recargando vista...');
-          
-          if (typeof window.recargarDatosApp === 'function') {
-            window.recargarDatosApp();
-          }
-          
-          // ✅ AÑADIDO: También recargar incidencias
-          if (typeof cargarIncidencias === 'function') {
-            google.script.run
-            .withSuccessHandler(function(response) {
-            if (response && response.success) {
-           todasLasIncidencias = response.incidencias || [];
-           actualizarContadorIncidencias();
-           }
-           })
-           .withFailureHandler(function(error) {
-           console.warn('⚠️ Error al recargar incidencias:', error);
-           })
-           .getIncidencias();
-          }
-          
-          adminHaCambiadoDatos = false;
-        } else {
-          console.log('✨ No hay cambios guardados, vista sin modificar');
-        }
       });
     }
-  });
+  }
 
   </script>
 
@@ -1275,6 +1235,8 @@
   <? if (isAdminForJs === 'true') { ?>
   <?!= include('admin-scripts'); ?>
   <? } ?>
+
+  <script>iniciarApp();</script>
 
 </body>
 

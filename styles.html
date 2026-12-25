@@ -74,18 +74,6 @@ body { margin: 0; padding: 0; }
   }
 }
 
-/* Animación para los Toasts */
-@keyframes slideIn {
-  from {
-    transform: translateX(100%);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
-}
-
 /* Overlay de carga para tarjetas */
 .card-loading-overlay {
   position: absolute;
@@ -119,16 +107,6 @@ body { margin: 0; padding: 0; }
 
 .removing-animation {
   animation: fadeOutScale 0.3s ease forwards;
-}
-
-/* Animación sutil para botón guardar */
-@keyframes bounce-subtle {
-  0%, 100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-5px);
-  }
 }
 
 /* Grid de iconos con scroll personalizado */
@@ -248,13 +226,6 @@ body { margin: 0; padding: 0; }
 
 /* Responsive adjustments */
 @media (max-width: 640px) {
-  .toast {
-    right: 1rem;
-    left: 1rem;
-    min-width: auto;
-  }
-
-  
   #iconifyGrid {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }
@@ -288,18 +259,6 @@ dialog[open] {
 .tab-content.active {
   display: block;
   animation: fadeIn 0.3s ease-out;
-}
-
-/* Animación sutil para nueva fila */
-@keyframes slideInRow {
-  from {
-    opacity: 0;
-    transform: translateY(-10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 /* Contenedor Centrado para Tablas Estrechas (Tramos) */

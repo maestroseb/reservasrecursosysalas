@@ -1,5 +1,45 @@
 # Historial de versiones
 
+## v1.7.0 — Revisión completa: velocidad y fiabilidad
+
+### Más rápido
+- **Apertura**: los datos llegan dentro de la propia página, sin una segunda llamada al servidor, y la app arranca sin esperar a la librería de iconos.
+- **Elegir recurso**: calendario y tramos aparecen al instante; la disponibilidad se refresca por detrás y solo se repinta si ha cambiado. *Mis reservas* también es inmediato.
+- **Guardado**: los datos se preparan antes del bloqueo y los emails se envían después de soltarlo, así que varios profesores guardando a la vez se esperan menos. Recursos, tramos, cursos y disponibilidad se escriben de una vez, y de la disponibilidad solo se envían las casillas cambiadas.
+- **Aprobar todas** las recurrentes: una sola llamada, con una única lectura y escritura de las reservas. Revocar una recurrencia tampoco lee ya las solicitudes dos veces.
+
+### Corregido
+- Tramos con guion en el ID (`T-006`, el formato que crea el propio panel): fallaban las recurrentes.
+- Al reservar, un error de conexión dejaba bloqueado el botón *Confirmar*; al cancelar, el hueco no se liberaba en pantalla.
+- El límite fijo de las 13:10 impedía reservar tramos de tarde para hoy: ahora manda `minutos_antelacion`. El calendario desactiva los días posteriores a `dias_vista_maximo`.
+- Panel de administración:
+  - Los cambios sin guardar se conservan al cambiar de pestaña, y se avisa al cambiar de recurso en Disponibilidad.
+  - Pulsar *Admin* durante la precarga ya no deja la pantalla en blanco, ni pulsarlo justo después de un recurso muestra dos pantallas a la vez.
+  - Los tramos nuevos no repiten ID, y se rechazan IDs duplicados o vacíos.
+  - Al guardar usuarios no se pierden los que se hayan dado de alta mientras tanto, y siempre queda al menos un administrador activo.
+- "Fin de curso" en recurrentes creadas desde julio apunta al año siguiente. Las fechas ya no se desplazan un día por la noche.
+- Una recurrencia directa que no puede generar ninguna reserva da error en vez de quedar registrada vacía.
+- Aprobar una solicitud recurrente ya no crea reservas de fechas pasadas ni en tramos bloqueados.
+- Cambiar el ID de un tramo actualiza también las reservas y solicitudes recurrentes que lo usan.
+- Los enlaces de los emails (cancelar, aprobar alta, aprobar recurrente) piden confirmación: antes actuaban solo con abrirse.
+- Si un administrador cambia el horario mientras alguien reserva, se avisa en vez de guardar una reserva en un tramo que ya no existe. El ID de un recurso ya guardado no se puede cambiar.
+- *Mis reservas* se actualiza también con lo hecho desde otro dispositivo. Cancelar una recurrencia entera respeta `horas_cancelacion`, y no se pueden cancelar reservas ya pasadas.
+- Los tramos sin la antelación mínima o más allá del límite de días ya no aparecen como disponibles.
+- Recurrentes: las creadas sobre un recurso en mantenimiento conservan la cantidad, el administrador ve las unidades pedidas y no se admite una fecha de fin pasada.
+- Incidencias: ya no pueden quedar en un recurso distinto del elegido, ni la nota de una aparecer en otra.
+- Una casilla de Config vacía usa el valor por defecto (antes podía bloquear las reservas).
+- La instalación nunca borra ni sobrescribe hojas con datos.
+
+### Seguridad
+- Consultar la disponibilidad exige ser usuario autorizado; aprobar o listar recurrentes, ser administrador.
+- Las notas de las reservas de otros profesores ya no se envían al navegador.
+- Corregida una inyección de código posible desde las incidencias, y las notas que empiezan por `=` se guardan como texto.
+
+### Limpieza
+- Eliminadas unas 1.000 líneas de código sin uso o duplicado.
+
+**Archivos a actualizar desde la v1.6.1** (todos a la vez): `AdminFunctions.gs`, `Codigo.gs`, `Incidencias.gs`, `ReservasRecurrentes.gs`, `Sesion.gs`, `Setup.gs`, `acceso.html`, `admin-panel.html`, `admin-scripts.html`, `index.html`, `registro.html`, `scripts.html`, `styles.html`. Después, crea una **nueva versión** de la implementación.
+
 ## v1.6.1 — Cantidad en reservas recurrentes
 
 ### Nuevo
