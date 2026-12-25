@@ -281,25 +281,18 @@ function saveBatchTramos(listaTramos) {
     
     const ss = getDB();
     const sheetTramos = ss.getSheetByName(SHEETS.TRAMOS);
-    const sheetDisp = ss.getSheetByName(SHEETS.DISPONIBILIDAD);
     
     const ids = (listaTramos || []).map(t => String(t.id_tramo || '').trim());
     if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error("Hay tramos sin ID o con el ID repetido.");
 
     const res = conLockScript_(() => {
-      // Si un tramo guardado cambia de ID, se actualizan sus referencias en Disponibilidad (columna C)
+      // Si un tramo guardado cambia de ID, se actualiza en todas las hojas que lo usan
       const cambios = {};
       listaTramos.forEach(t => {
-        if (t._originalId && t._originalId !== t.id_tramo) cambios[String(t._originalId).trim()] = t.id_tramo;
+        const nuevo = String(t.id_tramo).trim();
+        if (t._originalId && String(t._originalId).trim() !== nuevo) cambios[String(t._originalId).trim()] = nuevo;
       });
-      const filasDisp = sheetDisp.getLastRow() - 1;
-      if (Object.keys(cambios).length && filasDisp > 0) {
-        const rango = sheetDisp.getRange(2, 3, filasDisp, 1);
-        rango.setValues(rango.getValues().map(([id]) => {
-          const nuevo = cambios[String(id).trim()];
-          return [nuevo === undefined ? id : nuevo];
-        }));
-      }
+      if (Object.keys(cambios).length) renombrarTramos_(ss, cambios);
       reescribirTabla_(sheetTramos, listaTramos.map(t => [
         t.id_tramo, t.Nombre_Tramo || t.nombre, t.hora_inicio, t.hora_fin
       ]), 4);
@@ -311,6 +304,39 @@ function saveBatchTramos(listaTramos) {
     return { success: true, message: "Tramos guardados y referencias actualizadas." };
     
   } catch (e) { return { success: false, error: e.toString() }; }
+}
+
+// Sustituye IDs de tramo en Disponibilidad, Reservas y SolicitudesRecurrentes. cambios: { idViejo: idNuevo }
+function renombrarTramos_(ss, cambios) {
+  const nuevoId = id => {
+    const k = String(id).trim();
+    return Object.prototype.hasOwnProperty.call(cambios, k) ? cambios[k] : id;
+  };
+  const enColumna = (sheet, col, convertir) => {
+    const filas = sheet ? sheet.getLastRow() - 1 : 0;
+    if (filas < 1 || col < 1) return;
+    const rango = sheet.getRange(2, col, filas, 1);
+    const antes = rango.getValues();
+    const despues = antes.map(([v]) => [convertir(v)]);
+    if (despues.some((f, i) => f[0] !== antes[i][0])) rango.setValues(despues);
+  };
+
+  enColumna(ss.getSheetByName(SHEETS.DISPONIBILIDAD), 3, nuevoId);
+
+  const reservas = ss.getSheetByName(SHEETS.RESERVAS);
+  if (reservas && reservas.getLastColumn() > 0) {
+    const cabeceras = reservas.getRange(1, 1, 1, reservas.getLastColumn()).getValues()[0]
+      .map(h => String(h).trim().toLowerCase());
+    enColumna(reservas, cabeceras.indexOf('id_tramo') + 1, nuevoId);
+  }
+
+  const solicitudes = getOrCreateSheetSolicitudesRecurrentes();
+  enColumna(solicitudes, COLS_SOLICITUDES.ID_TRAMO + 1, nuevoId);
+  // "L:T001,M:T002" -> se cambia la parte del tramo
+  enColumna(solicitudes, COLS_SOLICITUDES.DIAS_SEMANA + 1, v => String(v).split(',').map(par => {
+    const k = par.indexOf(':');
+    return k === -1 ? par : par.slice(0, k + 1) + nuevoId(par.slice(k + 1));
+  }).join(','));
 }
 
 /* ===========================================

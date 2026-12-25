@@ -19,6 +19,9 @@
   - Al guardar usuarios no se pierden los que se hayan dado de alta mientras tanto, y siempre queda al menos un administrador activo.
 - "Fin de curso" en recurrentes creadas desde julio apunta al año siguiente. Las fechas ya no se desplazan un día por la noche.
 - Una recurrencia directa que no puede generar ninguna reserva da error en vez de quedar registrada vacía.
+- Aprobar una solicitud recurrente ya no crea reservas de fechas pasadas ni en tramos bloqueados.
+- Cambiar el ID de un tramo actualiza también las reservas y solicitudes recurrentes que lo usan.
+- El enlace de cancelación del email pide confirmación (antes cancelaba solo con abrirlo).
 - La instalación nunca borra ni sobrescribe hojas con datos.
 
 ### Seguridad

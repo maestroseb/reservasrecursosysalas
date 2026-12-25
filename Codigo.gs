@@ -1211,8 +1211,9 @@ function cancelarReservaCliente(reservaId) {
  * puede hacer que se cancele otra). El email lo envía quien llama, ya sin el lock.
  * @param {function(string): (string|null)} comprobarPermiso - recibe el email del dueño; devuelve el error o null
  * @param {boolean} exentoTope - true si no se aplica horas_cancelacion (administradores)
+ * @param {boolean} [soloConsulta] - true: hace todas las comprobaciones pero no cancela
  */
-function cancelarReservaPorId_(reservaId, comprobarPermiso, exentoTope) {
+function cancelarReservaPorId_(reservaId, comprobarPermiso, exentoTope, soloConsulta) {
   return conLockScript_(() => {
     try {
       const sheet = getDB().getSheetByName(SHEETS.RESERVAS);
@@ -1244,6 +1245,8 @@ function cancelarReservaPorId_(reservaId, comprobarPermiso, exentoTope) {
 
       const bloqueo = exentoTope ? null : motivoBloqueoCancelacion_(row[col('fecha')], row[col('id_tramo')]);
       if (bloqueo) return { success: false, message: bloqueo, details };
+
+      if (soloConsulta) return { success: true, pendienteConfirmar: true, email, details };
 
       sheet.getRange(fila, col('estado') + 1).setValue("Cancelada");
       return { success: true, email, details };
@@ -1295,28 +1298,64 @@ function firmarIdReserva_(idReserva) {
   return Utilities.base64EncodeWebSafe(firma).replace(/=+$/, '').substring(0, 24);
 }
 
-function handleEmailCancelation(reservaId, firma) {
+function cancelarDesdeEnlace_(reservaId, firma, soloConsulta) {
   // 🛡️ Enlace firmado (emails nuevos) o bien el propio dueño / un admin (emails antiguos)
   const firmaValida = firma && firma === firmarIdReserva_(reservaId);
   const emailClic = String(emailActual_() || '').toLowerCase().trim();
   const esAdmin = !!emailClic && checkUserAuthorization(emailClic).isAdmin;
 
-  const res = cancelarReservaPorId_(reservaId, emailDueno =>
+  return cancelarReservaPorId_(reservaId, emailDueno =>
     (firmaValida || esAdmin || (emailClic && emailClic === emailDueno)) ? null
       : "Solo quien hizo la reserva o un administrador puede cancelarla. Hazlo desde la aplicación.",
-    esAdmin);
+    esAdmin, soloConsulta);
+}
+
+// Abrir el enlace solo muestra la reserva y un botón: los antivirus de correo visitan los enlaces
+function handleEmailCancelation(reservaId, firma) {
+  const res = cancelarDesdeEnlace_(reservaId, firma, true);
 
   let pagina;
   if (!res.success) {
     const titulo = res.denegado ? "Acceso denegado" : (res.details ? "No se puede cancelar" : "Error");
-    pagina = buildHtmlCancelPage(titulo, escHtml_(res.message || res.error), res.details, '⚠️');
+    pagina = buildHtmlCancelPage(titulo, escHtml_(res.message), res.details, '⚠️');
   } else if (res.yaCancelada) {
     pagina = buildHtmlCancelPage("Aviso", "Esta reserva ya había sido cancelada.", res.details, 'ℹ️');
   } else {
-    sendCancelationEmail_(res.email, checkUserAuthorization(res.email).userName, res.details);
-    pagina = buildHtmlCancelPage("Reserva Cancelada", "Tu reserva ha sido cancelada con éxito.", res.details);
+    const js = v => JSON.stringify(String(v || '')).replace(/</g, '\\u003c');
+    pagina = buildHtmlCancelPage("¿Cancelar esta reserva?", `
+      <span id="texto">Pulsa el botón para confirmar la cancelación.</span><br><br>
+      <button id="btn" onclick="confirmar()" style="padding:12px 24px;border:0;border-radius:10px;background:#dc2626;color:#fff;font-size:1rem;font-weight:600;cursor:pointer">Sí, cancelar la reserva</button>
+      <script>
+        function confirmar() {
+          var btn = document.getElementById('btn'), texto = document.getElementById('texto');
+          btn.disabled = true;
+          btn.textContent = 'Cancelando...';
+          function fallo(m) {
+            texto.textContent = m || 'No se ha podido cancelar. Inténtalo de nuevo.';
+            btn.disabled = false;
+            btn.textContent = 'Reintentar';
+          }
+          google.script.run
+            .withSuccessHandler(function (r) {
+              if (!r || !r.success) { fallo(r && r.message); return; }
+              btn.remove();
+              document.querySelector('h1').textContent = 'Reserva Cancelada';
+              texto.textContent = 'Tu reserva ha sido cancelada con éxito.';
+            })
+            .withFailureHandler(function (e) { fallo(e && e.message); })
+            .confirmarCancelacionEmail(${js(reservaId)}, ${js(firma)});
+        }
+      </script>`, res.details, '❓');
   }
   return HtmlService.createHtmlOutput(pagina);
+}
+
+// La llama el botón de la página anterior. Repite todas las comprobaciones
+function confirmarCancelacionEmail(reservaId, firma) {
+  const res = cancelarDesdeEnlace_(reservaId, firma, false);
+  if (!res.success) return { success: false, message: res.message };
+  if (!res.yaCancelada) sendCancelationEmail_(res.email, checkUserAuthorization(res.email).userName, res.details);
+  return { success: true };
 }
 
 /* ============================================

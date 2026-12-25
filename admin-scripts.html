@@ -3438,6 +3438,12 @@ function guardarCambiosTramos() {
     clave: 'tramos', etiqueta: 'tramos',
     llamar: (ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko).saveBatchTramos(datosAEnviar),
     alExito: () => {
+      // El servidor también ha cambiado el ID en reservas y solicitudes
+      const nuevoId = new Map(datosAEnviar.filter(t => t._originalId && t._originalId !== t.id_tramo).map(t => [t._originalId, t.id_tramo]));
+      if (nuevoId.size) {
+        AdminState.reservas.forEach(r => { if (nuevoId.has(r.ID_Tramo)) r.ID_Tramo = nuevoId.get(r.ID_Tramo); });
+        cargarSolicitudesRecurrentesGlobal();
+      }
       // El renombrado de IDs ya se aplicó: los tramos enviados dejan de tener "_originalId"
       const enviados = new Set(datosAEnviar.map(t => t.id_tramo));
       AdminState.tramos.forEach(t => { if (enviados.has(t.id_tramo)) delete t._originalId; });

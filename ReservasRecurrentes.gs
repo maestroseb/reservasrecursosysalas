@@ -426,8 +426,8 @@ function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
       throw new Error(
         'No se pudo generar ninguna reserva. ' +
         (saltadas.length > 0
-          ? `${saltadas.length} fecha(s) ya estaban ocupadas (posiblemente por reservas previas sin cancelar correctamente). ` +
-            'Revisa la hoja Reservas y elimina filas huérfanas de recurrencias anteriores.'
+          ? `${saltadas.length} sesiones ya estaban ocupadas o bloqueadas en Disponibilidad. ` +
+            'Revisa las reservas existentes y los bloqueos del recurso.'
           : 'Verifica que el rango de fechas incluya días futuros con los tramos seleccionados.')
       );
     }
@@ -760,6 +760,11 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
       ocupacion[k] = (ocupacion[k] || 0) + r.cantidad;
     });
 
+    // Casillas bloqueadas en Disponibilidad ("1|T001" = lunes, T001)
+    const bloqueadas = new Set(getBloqueos_()
+      .filter(b => b.id_recurso.toLowerCase() === String(solicitud.id_recurso).trim().toLowerCase())
+      .map(b => b.dia_semana + '|' + b.id_tramo));
+
     // Recursos agrupados (carros...): se comprueban las UNIDADES libres, no solo si hay alguna reserva
     const recursoRec = getDatosEstaticos_().recursos.find(r => String(r.id_recurso) === String(solicitud.id_recurso));
     const agrupado = esRecursoAgrupado_(recursoRec);
@@ -783,7 +788,8 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
     Logger.log(`[generarReservas] diasSeleccionados: ${JSON.stringify(diasSeleccionados)}`);
 
     // Iterar desde fecha inicio hasta fecha fin
-    let fechaActual = new Date(fechaInicio);
+    // (nunca antes de hoy: la solicitud puede aprobarse después de su fecha de inicio)
+    let fechaActual = new Date(Math.max(fechaInicio.getTime(), Date.now()));
     fechaActual.setHours(0, 0, 0, 0);
 
     while (fechaActual <= fechaFin) {
@@ -801,7 +807,9 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
             ? (unidadesOcupadas + cantidadRec > capacidadRec)
             : unidadesOcupadas > 0;
 
-          if (yaReservado) {
+          if (bloqueadas.has((diaSemana || 7) + '|' + String(tramoActual).trim())) {
+            fechasSaltadas.push(fechaISO + ' (' + tramoActual + ', bloqueado)');
+          } else if (yaReservado) {
             fechasSaltadas.push(fechaISO + ' (' + tramoActual + ')');
           } else {
             // Generar ID único para la reserva
@@ -1175,7 +1183,7 @@ function crearRecurrenteDirecta(datos) {
     }
     if (resultado.reservasCreadas === 0) {
       throw new Error(resultado.fechasSaltadas.length
-        ? 'No se ha creado ninguna reserva: todas las sesiones ya estaban ocupadas.'
+        ? 'No se ha creado ninguna reserva: todas las sesiones estaban ocupadas o bloqueadas.'
         : 'No se ha creado ninguna reserva: revisa las fechas y los tramos elegidos.');
     }
 
@@ -1453,7 +1461,7 @@ function enviarEmailSolicitudAprobada_(datos) {
         </table>
 
         ${datos.fechasSaltadas && datos.fechasSaltadas.length > 0 ? `
-          <p style="color: #f59e0b;">⚠️ Algunas fechas ya estaban reservadas y se han saltado: ${datos.fechasSaltadas.join(', ')}</p>
+          <p style="color: #f59e0b;">⚠️ Algunas sesiones ya estaban ocupadas o bloqueadas y se han saltado: ${datos.fechasSaltadas.join(', ')}</p>
         ` : ''}
 
         ${datos.notas ? `<p><strong>Notas del administrador:</strong> ${escHtml_(datos.notas)}</p>` : ''}
