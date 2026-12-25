@@ -204,10 +204,15 @@ function hideLoading() {
   if (spinner) spinner.style.display = 'none'; 
 }
 
+// Cambio de vista a medias: Admin e Incidencias lo anulan para que no aparezca otra vista debajo
+let cambioDeVista = null;
+function anularCambioDeVista() { clearTimeout(cambioDeVista); }
+
 function switchView(viewToHide, viewToShow) {
    if (!viewToHide || !viewToShow) return;
+   anularCambioDeVista();
    viewToHide.classList.add('opacity-0');
-   setTimeout(() => {
+   cambioDeVista = setTimeout(() => {
      viewToHide.classList.add('hidden');
      viewToShow.classList.remove('hidden');
      void viewToShow.offsetWidth;
@@ -2565,6 +2570,7 @@ function mostrarSeccionIncidencias() {
   }
   
   // Ocultar todas las vistas
+  anularCambioDeVista();
   document.querySelectorAll('.view-section').forEach(el => {
     el.classList.add('hidden');
     el.classList.add('opacity-0');

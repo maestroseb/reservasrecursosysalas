@@ -358,34 +358,56 @@ function getSolicitudesRecurrentes(filtroEstado) {
  * @param {string} notasAdmin - Notas opcionales del admin
  */
 function aprobarSolicitudRecurrente(idSolicitud, notasAdmin) {
-  // Comprobar el estado y generar las reservas en un mismo bloqueo: dos aprobaciones a la vez no se duplican
-  const res = conLockScript_(() => aprobarSolicitudSinLock_(idSolicitud, notasAdmin));
-  if (res.datosEmail) {
-    enviarEmailSolicitudAprobada_(res.datosEmail); // ya sin el lock
-    delete res.datosEmail;
-  }
-  return res;
+  const lote = aprobarLote_([idSolicitud], notasAdmin);
+  return lote.success ? lote.resultados[0] : lote;
 }
 
 // Aprueba varias solicitudes en una sola llamada
 function aprobarSolicitudesRecurrentes(ids) {
-  return {
-    success: true,
-    resultados: (Array.isArray(ids) ? ids : []).map(id => Object.assign({ id_solicitud: id }, aprobarSolicitudRecurrente(id, '')))
-  };
+  const lote = aprobarLote_(Array.isArray(ids) ? ids : [], '');
+  if (lote.success) lote.resultados.forEach((r, i) => { r.id_solicitud = ids[i]; });
+  return lote;
 }
 
-function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
+// Todas con un solo bloqueo, una lectura de cada hoja y una escritura de Reservas.
+// Cada solicitud tiene en cuenta los huecos que han ocupado las anteriores.
+function aprobarLote_(ids, notasAdmin) {
+  if (!isUserAdmin()) return { success: false, error: 'No tienes permisos de administrador' };
+  const lote = conLockScript_(() => {
+    try {
+      const sheet = getOrCreateSheetSolicitudesRecurrentes();
+      const ctx = { data: sheet.getDataRange().getValues(), reservas: getActiveReservations_(), filas: [], resueltas: [] };
+      const resultados = ids.map(id => aprobarSolicitudSinLock_(id, notasAdmin, ctx));
+
+      // Primero las reservas: si fallara, ninguna solicitud constaría como aprobada
+      anadirFilas_(getDB().getSheetByName(SHEETS.RESERVAS), ctx.filas);
+      const adminEmail = emailActual_();
+      ctx.resueltas.forEach(fila => resolverSolicitud_(sheet, fila, 'Aprobada', adminEmail, notasAdmin));
+      return { success: true, resultados: resultados };
+    } catch (error) {
+      Logger.log('❌ Error en aprobarLote_: ' + error.message);
+      return { success: false, error: error.message };
+    }
+  });
+
+  // Los emails, ya sin el bloqueo; si uno falla, los demás salen igualmente
+  (lote.resultados || []).forEach(r => {
+    if (!r.datosEmail) return;
+    try {
+      enviarEmailSolicitudAprobada_(r.datosEmail);
+    } catch (e) {
+      Logger.log('⚠️ Error enviando email de aprobación: ' + e.message);
+    }
+    delete r.datosEmail;
+  });
+  return lote;
+}
+
+// ctx: datos compartidos por el lote (ver aprobarLote_). No escribe: deja anotado lo que hay que guardar
+function aprobarSolicitudSinLock_(idSolicitud, notasAdmin, ctx) {
   try {
     Logger.log('✅ Aprobando solicitud: ' + idSolicitud);
-
-    if (!isUserAdmin()) {
-      return { success: false, error: 'No tienes permisos de administrador' };
-    }
-
-    const adminEmail = emailActual_();
-    const sheet = getOrCreateSheetSolicitudesRecurrentes();
-    const data = sheet.getDataRange().getValues();
+    const data = ctx.data;
 
     // Buscar la solicitud
     let filaIndex = -1;
@@ -417,7 +439,7 @@ function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
     if (solicitud.estado !== 'Pendiente') throw new Error('Esta solicitud ya fue procesada');
 
     // Generar las reservas
-    const resultado = generarReservasDesdeRecurrenteSinLock_(solicitud);
+    const resultado = generarReservasDesdeRecurrenteSinLock_(solicitud, ctx);
 
     if (!resultado.success) {
       throw new Error(resultado.error || 'Error al generar reservas');
@@ -435,8 +457,8 @@ function aprobarSolicitudSinLock_(idSolicitud, notasAdmin) {
       );
     }
 
-    // Actualizar estado de la solicitud
-    resolverSolicitud_(sheet, filaIndex, 'Aprobada', adminEmail, notasAdmin);
+    ctx.resueltas.push(filaIndex);
+    data[filaIndex - 1][COLS_SOLICITUDES.ESTADO] = 'Aprobada'; // por si el id viniera repetido
 
     Logger.log(`✅ Solicitud ${idSolicitud} aprobada. ${resultado.reservasCreadas} reservas creadas.`);
 
@@ -583,36 +605,37 @@ function cancelarRecurrenciaAprobada(idSolicitud) {
       throw new Error('No tienes permisos para esta acción');
     }
 
-    const sheet = getOrCreateSheetSolicitudesRecurrentes();
-    const data = sheet.getDataRange().getValues();
-
-    // Buscar la solicitud
-    let filaIndex = -1;
+    // Una sola lectura, ya con el bloqueo: el estado no puede cambiar entre comprobarlo y guardarlo
     let solicitud = null;
-
-    for (let i = 1; i < data.length; i++) {
-      if (data[i][COLS_SOLICITUDES.ID_SOLICITUD] === idSolicitud) {
-        filaIndex = i + 1;
-        solicitud = {
-          email_usuario: data[i][COLS_SOLICITUDES.EMAIL_USUARIO],
-          nombre_usuario: data[i][COLS_SOLICITUDES.NOMBRE_USUARIO],
-          nombre_recurso: data[i][COLS_SOLICITUDES.NOMBRE_RECURSO],
-          dias_semana: data[i][COLS_SOLICITUDES.DIAS_SEMANA],
-          nombre_tramo: data[i][COLS_SOLICITUDES.NOMBRE_TRAMO],
-          fecha_inicio: data[i][COLS_SOLICITUDES.FECHA_INICIO],
-          fecha_fin: data[i][COLS_SOLICITUDES.FECHA_FIN],
-          estado: data[i][COLS_SOLICITUDES.ESTADO]
-        };
-        break;
-      }
-    }
-
-    if (!solicitud) throw new Error('Solicitud no encontrada');
-    if (solicitud.estado !== 'Aprobada') throw new Error('Solo se pueden cancelar solicitudes aprobadas');
-
-    // Primero las reservas: si algo falla, la recurrencia sigue constando como aprobada
     const resultCancelar = conLockScript_(() => {
-      const r = cancelarGrupoRecurrenteSinLock_(idSolicitud);
+      const sheet = getOrCreateSheetSolicitudesRecurrentes();
+      const data = sheet.getDataRange().getValues();
+
+      // Buscar la solicitud
+      let filaIndex = -1;
+
+      for (let i = 1; i < data.length; i++) {
+        if (data[i][COLS_SOLICITUDES.ID_SOLICITUD] === idSolicitud) {
+          filaIndex = i + 1;
+          solicitud = {
+            email_usuario: data[i][COLS_SOLICITUDES.EMAIL_USUARIO],
+            nombre_usuario: data[i][COLS_SOLICITUDES.NOMBRE_USUARIO],
+            nombre_recurso: data[i][COLS_SOLICITUDES.NOMBRE_RECURSO],
+            dias_semana: data[i][COLS_SOLICITUDES.DIAS_SEMANA],
+            nombre_tramo: data[i][COLS_SOLICITUDES.NOMBRE_TRAMO],
+            fecha_inicio: data[i][COLS_SOLICITUDES.FECHA_INICIO],
+            fecha_fin: data[i][COLS_SOLICITUDES.FECHA_FIN],
+            estado: data[i][COLS_SOLICITUDES.ESTADO]
+          };
+          break;
+        }
+      }
+
+      if (!solicitud) return { success: false, error: 'Solicitud no encontrada' };
+      if (solicitud.estado !== 'Aprobada') return { success: false, error: 'Solo se pueden cancelar solicitudes aprobadas' };
+
+      // Primero las reservas: si algo falla, la recurrencia sigue constando como aprobada
+      const r = cancelarGrupoRecurrenteSinLock_(idSolicitud, true);
       if (r.success) resolverSolicitud_(sheet, filaIndex, 'Cancelada', adminEmail, 'Cancelada por administrador');
       return r;
     });
@@ -715,7 +738,8 @@ function generarReservasDesdeRecurrente_(solicitud) {
   return conLockScript_(() => generarReservasDesdeRecurrenteSinLock_(solicitud));
 }
 
-function generarReservasDesdeRecurrenteSinLock_(solicitud) {
+// ctx (opcional, ver aprobarLote_): usa sus reservas ya leídas y le deja las filas en vez de escribirlas
+function generarReservasDesdeRecurrenteSinLock_(solicitud, ctx) {
   try {
     const ss = getDB();
     const sheetReservas = ss.getSheetByName(SHEETS.RESERVAS);
@@ -766,7 +790,7 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
 
     // Obtener reservas existentes para verificar disponibilidad
     const ocupacion = {}; // "fecha|tramo" -> unidades ocupadas de este recurso
-    getActiveReservations_().forEach(r => {
+    (ctx ? ctx.reservas : getActiveReservations_()).forEach(r => {
       if (String(r.id_recurso) !== String(solicitud.id_recurso)) return;
       const k = r.fecha + '|' + String(r.id_tramo);
       ocupacion[k] = (ocupacion[k] || 0) + r.cantidad;
@@ -880,7 +904,10 @@ function generarReservasDesdeRecurrenteSinLock_(solicitud) {
     }
 
     // Insertar todas las reservas de una vez
-    if (nuevasReservas.length > 0) {
+    if (ctx) {
+      ctx.filas.push(...nuevasReservas);
+      reservasObjetos.forEach(r => ctx.reservas.push({ id_recurso: r.ID_Recurso, fecha: r.Fecha, id_tramo: r.ID_Tramo, cantidad: r.Cantidad }));
+    } else {
       anadirFilas_(sheetReservas, nuevasReservas);
     }
 
@@ -912,7 +939,8 @@ function cancelarGrupoRecurrente(idSolicitud) {
   return conLockScript_(() => cancelarGrupoRecurrenteSinLock_(idSolicitud));
 }
 
-function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
+// sinResolver: quien llama ya se encarga de marcar la solicitud como cancelada
+function cancelarGrupoRecurrenteSinLock_(idSolicitud, sinResolver) {
   try {
     Logger.log('🗑️ Eliminando reservas del grupo recurrente: ' + idSolicitud);
 
@@ -975,7 +1003,7 @@ function cancelarGrupoRecurrenteSinLock_(idSolicitud) {
     const eliminadas = filasAEliminar.length;
 
     // Si no, la recurrencia seguiría "Aprobada" y bloqueando su hueco para otras solicitudes
-    if (eliminadas > 0) {
+    if (eliminadas > 0 && !sinResolver) {
       const sheetSol = getOrCreateSheetSolicitudesRecurrentes();
       const dataSol = sheetSol.getDataRange().getValues();
       const i = dataSol.findIndex((f, n) => n > 0 && String(f[COLS_SOLICITUDES.ID_SOLICITUD]) === String(idSolicitud));

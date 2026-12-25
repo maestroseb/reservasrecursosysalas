@@ -1081,6 +1081,7 @@
       const btnVolver = document.getElementById('btnVolverApp');
 
       // Ocultar las vistas de la app y mostrar el panel
+      anularCambioDeVista();
       document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
       if (adminPanel) {
          adminPanel.classList.remove('hidden');

@@ -6,7 +6,7 @@
 - **Apertura**: los datos llegan dentro de la propia página, sin una segunda llamada al servidor, y la app arranca sin esperar a la librería de iconos.
 - **Elegir recurso**: calendario y tramos aparecen al instante; la disponibilidad se refresca por detrás y solo se repinta si ha cambiado. *Mis reservas* también es inmediato.
 - **Guardado**: los datos se preparan antes del bloqueo y los emails se envían después de soltarlo, así que varios profesores guardando a la vez se esperan menos. Recursos, tramos, cursos y disponibilidad se escriben de una vez, y de la disponibilidad solo se envían las casillas cambiadas.
-- **Aprobar todas** las recurrentes: una sola llamada.
+- **Aprobar todas** las recurrentes: una sola llamada, con una única lectura y escritura de las reservas. Revocar una recurrencia tampoco lee ya las solicitudes dos veces.
 
 ### Corregido
 - Tramos con guion en el ID (`T-006`, el formato que crea el propio panel): fallaban las recurrentes.
@@ -14,7 +14,7 @@
 - El límite fijo de las 13:10 impedía reservar tramos de tarde para hoy: ahora manda `minutos_antelacion`. El calendario desactiva los días posteriores a `dias_vista_maximo`.
 - Panel de administración:
   - Los cambios sin guardar se conservan al cambiar de pestaña, y se avisa al cambiar de recurso en Disponibilidad.
-  - Pulsar *Admin* durante la precarga ya no deja la pantalla en blanco.
+  - Pulsar *Admin* durante la precarga ya no deja la pantalla en blanco, ni pulsarlo justo después de un recurso muestra dos pantallas a la vez.
   - Los tramos nuevos no repiten ID, y se rechazan IDs duplicados o vacíos.
   - Al guardar usuarios no se pierden los que se hayan dado de alta mientras tanto, y siempre queda al menos un administrador activo.
 - "Fin de curso" en recurrentes creadas desde julio apunta al año siguiente. Las fechas ya no se desplazan un día por la noche.
